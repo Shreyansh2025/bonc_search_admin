@@ -24,8 +24,12 @@ from app.schemas.platform import (
     CategoryUpdateRequest,
     IngestRequest,
     JoinViewPreviewRequest,
+    PlatformDraftPreviewRequest,
     PlatformSearchRequest,
     SourceValidationRequest,
+    TestFeedbackItem,
+    TestFeedbackListResponse,
+    TestFeedbackUpsertRequest,
 )
 from app.services import admin_auth, platform_search, source_sync
 
@@ -43,6 +47,9 @@ _require_ingestion_write = admin_auth.require_admin_permission(
 )
 _require_analytics_read = admin_auth.require_admin_permission(
     admin_auth.ADMIN_PERMISSION_ANALYTICS_READ
+)
+_require_search_execute = admin_auth.require_admin_permission(
+    admin_auth.ADMIN_PERMISSION_SEARCH_EXECUTE
 )
 
 router = APIRouter(
@@ -359,7 +366,7 @@ def admin_update_category(
     body: CategoryUpdateRequest,
     principal: admin_auth.AdminPrincipal = Depends(_require_categories_write),
 ):
-    """Update category configuration with optimistic concurrency and cache invalidation."""
+    """Update category configuration with optimistic concurrency and conditional cache invalidation."""
     if body.config.category_id != category_id:
         raise HTTPException(
             status_code=422,
@@ -372,7 +379,14 @@ def admin_update_category(
             updated_by=principal.actor,
             change_reason=body.change_reason,
         )
-        platform_search.invalidate_category_index(category_id)
+        if result.get("index_rebuild_required", True):
+            platform_search.invalidate_category_index(category_id)
+        else:
+            platform_search.sync_cached_config_version(
+                category_id,
+                config_version=result["config_version"],
+                index_version=result["index_version"],
+            )
         return result
     except category_store.CategoryNotFoundError as exc:
         raise _not_found(exc) from exc
@@ -396,7 +410,14 @@ def admin_rollback_category(
             updated_by=principal.actor,
             reason=body.reason,
         )
-        platform_search.invalidate_category_index(validated_category_id)
+        if result.get("index_rebuild_required", True):
+            platform_search.invalidate_category_index(validated_category_id)
+        else:
+            platform_search.sync_cached_config_version(
+                validated_category_id,
+                config_version=result["config_version"],
+                index_version=result["index_version"],
+            )
         return result
     except category_store.CategoryNotFoundError as exc:
         raise _not_found(exc) from exc
@@ -417,6 +438,40 @@ def admin_rollback_category(
         ) from exc
 
 
+@router.post("/categories/{category_id}/preview-search")
+def admin_preview_search_category(
+    category_id: str,
+    body: PlatformDraftPreviewRequest,
+    _principal: admin_auth.AdminPrincipal = Depends(_require_search_execute),
+):
+    """Execute a dry-run search against an unsaved draft config without mutating live state or KPIs."""
+    if body.draft_config.category_id != category_id:
+        raise HTTPException(
+            status_code=422,
+            detail="URL category_id must match draft_config.category_id",
+        )
+    try:
+        return platform_search.preview_search_category(
+            query=body.query,
+            category_id=category_id,
+            draft_config=body.draft_config,
+            page=body.page,
+            page_size=body.page_size,
+            filters=[item.model_dump() for item in body.filters],
+        )
+    except category_store.CategoryNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(
+            "Admin draft preview search failed (category=%s, exception_type=%s)",
+            category_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Draft preview search failed") from exc
+
+
 @router.get("/categories/{category_id}/feedback")
 def admin_get_category_feedback(
     category_id: str,
@@ -428,6 +483,47 @@ def admin_get_category_feedback(
         return category_store.get_feedback(category_id, limit=limit)
     except category_store.CategoryNotFoundError as exc:
         raise _not_found(exc) from exc
+
+
+@router.post("/categories/{category_id}/test-feedback", response_model=TestFeedbackItem)
+def admin_upsert_category_test_feedback(
+    category_id: str,
+    body: TestFeedbackUpsertRequest,
+    principal: admin_auth.AdminPrincipal = Depends(_require_search_execute),
+):
+    """Create or update an admin/tester relevance rating and note for one engine test result."""
+    try:
+        return category_store.upsert_test_feedback(
+            category_id,
+            query=body.query,
+            document_id=body.document_id,
+            is_relevant=body.is_relevant,
+            note=body.note,
+            result_rank=body.result_rank,
+            result_score=body.result_score,
+            config_version=body.config_version,
+            index_version=body.index_version,
+            created_by=principal.actor,
+        )
+    except category_store.CategoryNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/categories/{category_id}/test-feedback", response_model=TestFeedbackListResponse)
+def admin_list_category_test_feedback(
+    category_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    _principal: admin_auth.AdminPrincipal = Depends(_require_analytics_read),
+):
+    """List saved admin/tester relevance ratings and notes for one category."""
+    try:
+        return category_store.list_test_feedback(category_id, limit=limit)
+    except category_store.CategoryNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/categories/{category_id}/history")

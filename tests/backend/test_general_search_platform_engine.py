@@ -214,14 +214,15 @@ class TestGeneralSearchPlatformEngine(unittest.TestCase):
             dup = client.post("/api/admin/platform/categories", json=cfg, headers=self.headers)
             self.assertEqual(dup.status_code, 409)
 
-            # Update v1 -> v2
+            # Update v1 -> v2 (include an index-affecting field schema change so IndexVersion bumps)
             cfg_v2 = _category_config(category_id="engineers", display_name="Engineers v2")
+            cfg_v2["fields"][2]["semantic"] = True
             r2 = client.put(
                 "/api/admin/platform/categories/engineers",
                 json={
                     "expected_version": 1,
                     "config": cfg_v2,
-                    "change_reason": "Rename display name",
+                    "change_reason": "Rename display name and enable semantic on city",
                 },
                 headers=self.headers,
             )

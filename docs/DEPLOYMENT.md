@@ -4,7 +4,7 @@
 
 ## 1. Topology
 
-- **Backend**: `gunicorn -c gunicorn.conf.py app.main:app` bound privately to `127.0.0.1:8004` (`WEB_CONCURRENCY=1` so in-memory FAISS category caches stay consistent on updates/rollbacks/syncs).
+- **Backend**: `gunicorn -c gunicorn.conf.py app.main:app` bound privately to `127.0.0.1:8000` (`WEB_CONCURRENCY=1` so in-memory FAISS category caches stay consistent on updates/rollbacks/syncs).
 - **Frontend**: Static bundle from `frontend/dist/` served via Nginx under `/search-admin/` (built with `VITE_BASE_PATH=/search-admin/` and `VITE_ADMIN_API_BASE_URL=/search-admin-api`), or Vite dev server on `127.0.0.1:5175` locally.
 - **No port-`8002` dependency**: Do not add `After=` or `Wants=` dependencies on legacy `bonc-search-ai-staging.service`. Stop any legacy port-`8002` writer before pointing `bonc_search_admin` at staging `searchai.*` tables (see [DATABASE_OWNERSHIP.md](DATABASE_OWNERSHIP.md)).
 
@@ -46,10 +46,10 @@
 
 ```bash
 # Process liveness (always 200 when process is up)
-curl -fsS http://127.0.0.1:8004/health/live
+curl -fsS http://127.0.0.1:8000/health/live
 
 # Readiness (200 when BONC auth provider + platform SQL DB are ready; 503 otherwise)
-curl -i http://127.0.0.1:8004/health/ready
+curl -i http://127.0.0.1:8000/health/ready
 ```
 
 Note: If `BONC_AUTH_VERIFY_URL` is unset, `/health/ready` reports `authProvider: "not_configured"` (HTTP `503`) and all Admin endpoints fail closed with HTTP `503`.

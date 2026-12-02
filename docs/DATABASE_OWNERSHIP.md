@@ -2,7 +2,7 @@
 
 ## 1. Strict Schema Ownership
 
-`backend/app/db/platform_db.py` independently owns access to the six General Search Platform tables in the `searchai` schema:
+`backend/app/db/platform_db.py` independently owns access to the seven General Search Platform tables in the `searchai` schema:
 
 | Owned Table | Purpose | Read / Write Ownership |
 |---|---|---|
@@ -12,10 +12,11 @@
 | `searchai.SearchFeedback` | Historical relevance judgments & ranking snapshots | Read-Only (`Search_Admin` — inline write removed per Decision #2) |
 | `searchai.SearchLogs` | Persistent public & admin search execution telemetry | Append/Read (`Search_Admin`) |
 | `searchai.ApiRequestLogs` | Persistent API latency and HTTP 4xx/5xx telemetry | Append/Read (`Search_Admin`) |
+| `searchai.SearchTestFeedback` | Admin/tester engine-testing relevance ratings & notes (isolated from `SearchFeedback` and KPIs) | Read/Write (`Search_Admin`) |
 
 ### Reference SQL Server Schema
 
-See [general_search_platform_schema.sql](../backend/sql/general_search_platform_schema.sql) for the complete idempotent SQL Server DDL covering all six `searchai.*` tables, check constraints, foreign keys, and analytics indexes. **Do not execute DDL against production without DBA approval.**
+See [general_search_platform_schema.sql](../backend/sql/general_search_platform_schema.sql) for the complete idempotent SQL Server DDL covering all seven `searchai.*` tables, check constraints, foreign keys, and analytics indexes. **Do not execute DDL against production without DBA approval.**
 
 ## 2. Strictly Excluded Tables (Never Accessed by `Search_Admin`)
 
@@ -29,12 +30,12 @@ Search Admin authenticates all administrators statelessly through BONC JWT verif
 
 ## 4. Database Cutover Rules (Preventing Dual Writers)
 
-Because the legacy split Search AI microservice (`py-backend/app/search_main.py`, port `8002`) previously wrote to staging `searchai.*` tables, operators **MUST NOT** run both `py-backend` (port `8002`) and `Search_Admin` (port `8004`) simultaneously against the same `searchai.*` SQL Server database:
+Because the legacy split Search AI microservice (`py-backend/app/search_main.py`, port `8002`) previously wrote to staging `searchai.*` tables, operators **MUST NOT** run both `py-backend` (port `8002`) and `Search_Admin` (port `8000`) simultaneously against the same `searchai.*` SQL Server database:
 
 1. **Before cutover**: Test `Search_Admin` exclusively with isolated SQLite tests or a dedicated local/dev SQL Server database.
 2. **During cutover to staging**:
    - Stop and disable the legacy port-`8002` `search_main.py` service so it can no longer mutate `searchai.*` rows or hold stale in-memory FAISS caches.
-   - Verify all 6 `searchai.*` tables exist and match `general_search_platform_schema.sql` (including `SearchCategoryHistory.RolledBackFromVersion`).
+   - Verify all 7 `searchai.*` tables exist and match `general_search_platform_schema.sql` (including `SearchCategoryHistory.RolledBackFromVersion` and `SearchTestFeedback`).
    - Configure `SEARCH_PLATFORM_SQL_ODBC_CONNECT_STAGING`, `BONC_AUTH_VERIFY_URL`, and any `SEARCH_SOURCE_*` read-only profiles in `/etc/bonc-search-admin/backend.env`.
    - Start `bonc-search-admin-backend.service` (`WEB_CONCURRENCY=1`) and verify `/health/live`, `/health/ready`, and `/api/admin/platform/system-health`.
 3. **Production**: Keep `PRODUCTION_OBSERVABILITY_ENABLED=false` until Stage 3 VPS deployment verification, network path review, and upstream authentication sign-off are complete.

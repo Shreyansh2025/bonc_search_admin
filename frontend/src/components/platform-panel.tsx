@@ -2,11 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import PlatformSearchResults from "./platform-search-results";
 import {
+  computeCategoryConfigDiff,
+  extractFullDraftFromConfig,
+  validateTermBoostRules,
+} from "../lib/config-diff";
+import {
+  EngineKeyedRequestCoordinator,
   EngineRequestCoordinator,
+  buildTestFeedbackKey,
   isAbortError,
   isSearchResultForActiveEngine,
+  isTestFeedbackForActiveEngine,
   resolveCategoryAfterRefresh,
   resolveSelectedEngineRecord,
+  upsertTestFeedbackInList,
+  type ResultTestFeedbackDraft,
+  type ResultTestFeedbackStatus,
+  type TestingSearchMode,
 } from "../lib/engine-testing-state";
 import {
   createPlatformCategory,
@@ -18,16 +30,22 @@ import {
   getPlatformCategories,
   getPlatformCategoryHistory,
   getPlatformFeedback,
+  getPlatformTestFeedback,
   ingestPlatformDocuments,
   rollbackPlatformCategory,
   runPlatformAdminSearch,
+  runPlatformDraftPreviewSearch,
   syncPlatformCategory,
   updatePlatformCategory,
+  upsertPlatformTestFeedback,
   type PlatformCategoryConfig,
   type PlatformCategoryRecord,
   type PlatformCategoryHistoryItem,
   type PlatformFeedbackItem,
   type PlatformFeedbackSummary,
+  type PlatformTermBoostRule,
+  type PlatformTestFeedbackListResponse,
+  type PlatformTestFeedbackUpsertRequest,
   type PlatformFieldConfig,
   type PlatformFieldRole,
   type PlatformSearchFilter,
@@ -82,6 +100,7 @@ export function normalizeLoadedFieldConfig(
     ...field,
     aliases: [...(field.aliases || [])],
     filterable: field.filterable ?? false,
+    public_visible: field.public_visible ?? true,
     data_type: field.data_type ?? "text",
     query_filter_mode: field.query_filter_mode ?? "none",
     query_match: field.query_match ?? "all",
@@ -235,6 +254,8 @@ export default function PlatformPanel({
   const [publicEnabled, setPublicEnabled] = useState(false);
   const [fields, setFields] = useState<PlatformFieldConfig[]>(INITIAL_FIELDS);
   const [synonymText, setSynonymText] = useState("");
+  const [instructions, setInstructions] = useState("");
+  const [termBoosts, setTermBoosts] = useState<PlatformTermBoostRule[]>([]);
   const [minScore, setMinScore] = useState(20);
   const [highConfidenceScore, setHighConfidenceScore] = useState(75);
   const [lexicalWeight, setLexicalWeight] = useState(0.65);
@@ -244,6 +265,8 @@ export default function PlatformPanel({
   const [candidateLimit, setCandidateLimit] = useState(50);
   const [editingVersion, setEditingVersion] = useState<number | null>(null);
   const [showEditorForm, setShowEditorForm] = useState(false);
+  const [diffTargetVersion, setDiffTargetVersion] = useState<number | null>(null);
+  const [diffBaseVersion, setDiffBaseVersion] = useState<number | "current">("current");
 
   const [selectedCategory, setSelectedCategory] = useState(initialCategoryId || "");
   const [rawDocuments, setRawDocuments] = useState(
@@ -261,7 +284,8 @@ export default function PlatformPanel({
   const [feedbackFilterQuery, setFeedbackFilterQuery] = useState("");
   const [changeReason, setChangeReason] = useState("");
 
-  // Generic Search Engine Testing state (no inline feedback writing)
+  // Generic Search Engine Testing state (plus isolated searchai.SearchTestFeedback state)
+  const [testSearchMode, setTestSearchMode] = useState<TestingSearchMode>("live");
   const [query, setQuery] = useState("");
   const [searchFilters, setSearchFilters] = useState<PlatformSearchFilter[]>([]);
   const [searchResult, setSearchResult] = useState<PlatformSearchResponse | null>(null);
@@ -271,6 +295,24 @@ export default function PlatformPanel({
   const [testPageSize, setTestPageSize] = useState(10);
   const [showQueryPlanJson, setShowQueryPlanJson] = useState(false);
   const [expandedDocRawIds, setExpandedDocRawIds] = useState<Record<string, boolean>>({});
+  const [testFeedbackList, setTestFeedbackList] =
+    useState<PlatformTestFeedbackListResponse | null>(null);
+  const [loadingTestFeedback, setLoadingTestFeedback] = useState(false);
+  const [testFeedbackLoadError, setTestFeedbackLoadError] = useState("");
+  const [testFeedbackFilterVerdict, setTestFeedbackFilterVerdict] = useState<
+    "all" | "relevant" | "not_relevant"
+  >("all");
+  const [testFeedbackFilterQuery, setTestFeedbackFilterQuery] = useState("");
+  const [testFeedbackDrafts, setTestFeedbackDrafts] = useState<
+    Record<string, ResultTestFeedbackDraft>
+  >({});
+  const [testFeedbackSubmitting, setTestFeedbackSubmitting] = useState<
+    Record<string, boolean>
+  >({});
+  const [testFeedbackStatus, setTestFeedbackStatus] = useState<
+    Record<string, ResultTestFeedbackStatus>
+  >({});
+  const [testFeedbackErrors, setTestFeedbackErrors] = useState<Record<string, string>>({});
 
   // Engine selection refs & async request coordinators (prevent stale snap-back and request races)
   const selectedCategoryRef = useRef<string>(initialCategoryId || "");
@@ -292,6 +334,12 @@ export default function PlatformPanel({
   );
   const feedbackCoordinatorRef = useRef<EngineRequestCoordinator>(
     new EngineRequestCoordinator(initialCategoryId || ""),
+  );
+  const testFeedbackLoadCoordinatorRef = useRef<EngineRequestCoordinator>(
+    new EngineRequestCoordinator(initialCategoryId || ""),
+  );
+  const testFeedbackSaveCoordinatorRef = useRef<EngineKeyedRequestCoordinator>(
+    new EngineKeyedRequestCoordinator(initialCategoryId || ""),
   );
   const refreshRequestIdRef = useRef<number>(0);
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -333,6 +381,33 @@ export default function PlatformPanel({
     }
   }, []);
 
+  const loadTestFeedback = useCallback(async (id: string) => {
+    if (!id) {
+      testFeedbackLoadCoordinatorRef.current.invalidate();
+      testFeedbackLoadCoordinatorRef.current.setActiveCategory("");
+      setTestFeedbackList(null);
+      setTestFeedbackLoadError("");
+      setLoadingTestFeedback(false);
+      return;
+    }
+    const token = testFeedbackLoadCoordinatorRef.current.begin(id);
+    setLoadingTestFeedback(true);
+    setTestFeedbackLoadError("");
+    try {
+      const summary = await getPlatformTestFeedback(id, 200, { signal: token.signal });
+      if (!testFeedbackLoadCoordinatorRef.current.isCurrent(token)) return;
+      setTestFeedbackList(summary);
+    } catch (e) {
+      if (!testFeedbackLoadCoordinatorRef.current.isCurrent(token) || isAbortError(e)) return;
+      setTestFeedbackList(null);
+      setTestFeedbackLoadError(getError(e, "Unable to load saved tester evaluations."));
+    } finally {
+      if (testFeedbackLoadCoordinatorRef.current.isCurrent(token)) {
+        setLoadingTestFeedback(false);
+      }
+    }
+  }, []);
+
   const selectEngine = useCallback(
     (
       nextCategoryId: string,
@@ -352,10 +427,15 @@ export default function PlatformPanel({
       historyCoordinatorRef.current.setActiveCategory(nextCategoryId);
       feedbackCoordinatorRef.current.invalidate();
       feedbackCoordinatorRef.current.setActiveCategory(nextCategoryId);
+      testFeedbackLoadCoordinatorRef.current.invalidate();
+      testFeedbackLoadCoordinatorRef.current.setActiveCategory(nextCategoryId);
+      testFeedbackSaveCoordinatorRef.current.invalidate();
+      testFeedbackSaveCoordinatorRef.current.setActiveCategory(nextCategoryId);
 
       setSelectedCategory(nextCategoryId);
 
       if (options.resetTesting !== false || isChanging) {
+        setTestSearchMode("live");
         setSearchFilters([]);
         setSearchResult(null);
         setSearchDurationMs(null);
@@ -363,6 +443,10 @@ export default function PlatformPanel({
         setTestPage(1);
         setShowQueryPlanJson(false);
         setExpandedDocRawIds({});
+        setTestFeedbackDrafts({});
+        setTestFeedbackSubmitting({});
+        setTestFeedbackStatus({});
+        setTestFeedbackErrors({});
       }
 
       if (options.clearNotices !== false) {
@@ -371,7 +455,12 @@ export default function PlatformPanel({
       }
 
       setCategoryHistory([]);
+      setDiffTargetVersion(null);
+      setDiffBaseVersion("current");
       setFeedbackSummary(null);
+      setTestFeedbackList(null);
+      setTestFeedbackLoadError("");
+      setLoadingTestFeedback(false);
 
       if (options.notifyParent !== false) {
         onSelectedCategoryChangeRef.current?.(nextCategoryId);
@@ -380,9 +469,10 @@ export default function PlatformPanel({
       if (nextCategoryId) {
         void loadHistory(nextCategoryId);
         void loadFeedback(nextCategoryId);
+        void loadTestFeedback(nextCategoryId);
       }
     },
-    [loadFeedback, loadHistory],
+    [loadFeedback, loadHistory, loadTestFeedback],
   );
 
   const loadAllCategoriesFeedback = useCallback(
@@ -437,6 +527,7 @@ export default function PlatformPanel({
       } else if (nextSelected) {
         void loadHistory(nextSelected);
         void loadFeedback(nextSelected);
+        void loadTestFeedback(nextSelected);
       }
       void loadAllCategoriesFeedback(result);
     } catch (e) {
@@ -458,13 +549,15 @@ export default function PlatformPanel({
         setLoading(false);
       }
     }
-  }, [loadAllCategoriesFeedback, loadFeedback, loadHistory, selectEngine]);
+  }, [loadAllCategoriesFeedback, loadFeedback, loadHistory, loadTestFeedback, selectEngine]);
 
   useEffect(() => {
     void refresh();
     const searchCoord = searchCoordinatorRef.current;
     const historyCoord = historyCoordinatorRef.current;
     const feedbackCoord = feedbackCoordinatorRef.current;
+    const testFeedbackLoadCoord = testFeedbackLoadCoordinatorRef.current;
+    const testFeedbackSaveCoord = testFeedbackSaveCoordinatorRef.current;
     return () => {
       refreshRequestIdRef.current += 1;
       refreshAbortRef.current?.abort();
@@ -472,6 +565,8 @@ export default function PlatformPanel({
       searchCoord.invalidate();
       historyCoord.invalidate();
       feedbackCoord.invalidate();
+      testFeedbackLoadCoord.invalidate();
+      testFeedbackSaveCoord.invalidate();
     };
   }, [refresh]);
 
@@ -590,6 +685,7 @@ export default function PlatformPanel({
         semantic: true,
         aliases: [],
         filterable: false,
+        public_visible: true,
         data_type: "text",
         query_filter_mode: "none",
         query_match: "all",
@@ -616,46 +712,133 @@ export default function PlatformPanel({
     );
   };
 
+  const termBoostDiagnostics = useMemo(
+    () => validateTermBoostRules(termBoosts, fields),
+    [termBoosts, fields],
+  );
+
+  const addTermBoost = () => {
+    if (termBoosts.length >= 50) return;
+    setTermBoosts((current) => [
+      ...current,
+      { term: "", boost: 5, field_key: null },
+    ]);
+  };
+
+  const updateTermBoost = (
+    index: number,
+    patch: Partial<PlatformTermBoostRule>,
+  ) => {
+    setTermBoosts((current) =>
+      current.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)),
+    );
+  };
+
+  const removeTermBoost = (index: number) => {
+    setTermBoosts((current) => current.filter((_, i) => i !== index));
+  };
+
+  const applyConfigToEditorDraft = useCallback(
+    (config: PlatformCategoryConfig) => {
+      const draft = extractFullDraftFromConfig(config);
+      setCategoryId(draft.categoryId);
+      setDisplayName(draft.displayName);
+      setDescription(draft.description);
+      setEngineActive(draft.active);
+      setPublicEnabled(draft.publicSearchEnabled);
+      setSourceType(draft.sourceType);
+      setSourceCatalog(null);
+      setMappingSuggestions(null);
+      setSourceValidation(null);
+      setSelectedJoinRelationships([]);
+      setViewPreview(null);
+      setConnectionEnv(draft.connectionEnv);
+      setSchema(draft.schema);
+      setTable(draft.table);
+      setIdColumn(draft.idColumn);
+      setMaxRecords(draft.maxRecords);
+      setSourceFilters(draft.sourceFilters);
+      setFields(draft.fields.map(normalizeLoadedFieldConfig));
+      setSynonymText(draft.synonymText);
+      setInstructions(draft.instructions);
+      setTermBoosts(draft.termBoosts);
+      setMinScore(draft.rules.semantic_min_score);
+      setHighConfidenceScore(draft.rules.semantic_high_confidence_score);
+      setLexicalWeight(draft.rules.lexical_weight);
+      setSemanticWeight(draft.rules.semantic_weight);
+      setLexicalEnabled(draft.rules.lexical_enabled);
+      setSemanticEnabled(draft.rules.semantic_enabled);
+      setCandidateLimit(draft.rules.semantic_candidate_limit);
+    },
+    [],
+  );
+
+  const buildDraftCategoryConfig = useCallback((): PlatformCategoryConfig => {
+    return {
+      category_id: categoryId.trim().toLowerCase(),
+      display_name: displayName.trim(),
+      description: description.trim() || null,
+      source:
+        sourceType === "push"
+          ? { type: "push" }
+          : {
+              type: "sqlserver",
+              connection_env: connectionEnv.trim(),
+              schema: schema.trim(),
+              table: table.trim(),
+              id_column: idColumn.trim(),
+              max_records: maxRecords,
+              filters: sourceFilters,
+            },
+      fields: fields.map(normalizeLoadedFieldConfig),
+      synonyms: synonymDiagnostics.groups,
+      rules: {
+        ...DEFAULT_RULES,
+        lexical_enabled: lexicalEnabled,
+        semantic_enabled: semanticEnabled,
+        semantic_min_score: minScore,
+        semantic_high_confidence_score: highConfidenceScore,
+        semantic_candidate_limit: candidateLimit,
+        lexical_weight: lexicalWeight,
+        semantic_weight: semanticWeight,
+      },
+      instructions: instructions.trim() || null,
+      term_boosts: termBoostDiagnostics.validRules,
+      active: engineActive,
+      public_search_enabled: publicEnabled,
+    };
+  }, [
+    candidateLimit,
+    categoryId,
+    connectionEnv,
+    description,
+    displayName,
+    engineActive,
+    fields,
+    highConfidenceScore,
+    idColumn,
+    instructions,
+    lexicalEnabled,
+    lexicalWeight,
+    maxRecords,
+    minScore,
+    publicEnabled,
+    schema,
+    semanticEnabled,
+    semanticWeight,
+    sourceFilters,
+    sourceType,
+    synonymDiagnostics.groups,
+    table,
+    termBoostDiagnostics.validRules,
+  ]);
+
   const loadCategoryForEdit = (item: PlatformCategoryRecord) => {
     const config = item.config;
-    setCategoryId(config.category_id);
-    setDisplayName(config.display_name);
-    setDescription(config.description || "");
-    setEngineActive(config.active);
-    setSourceType(config.source.type);
-    setSourceCatalog(null);
-    setMappingSuggestions(null);
-    setSourceValidation(null);
-    setSelectedJoinRelationships([]);
-    setViewPreview(null);
-    if (config.source.type === "sqlserver") {
-      setConnectionEnv(config.source.connection_env);
-      setSchema(config.source.schema);
-      setTable(config.source.table);
-      setIdColumn(config.source.id_column);
-      setMaxRecords(config.source.max_records);
-      setSourceFilters(
-        config.source.filters.map((filter) => ({
-          ...filter,
-          values: [...(filter.values || [])],
-        })),
-      );
-    } else {
-      setSourceFilters([]);
-    }
-    setFields(config.fields.map(normalizeLoadedFieldConfig));
-    setSynonymText(
-      (config.synonyms || []).map((group) => group.terms.join(", ")).join("\n"),
-    );
-    setMinScore(config.rules.semantic_min_score);
-    setHighConfidenceScore(config.rules.semantic_high_confidence_score ?? 75);
-    setLexicalWeight(config.rules.lexical_weight);
-    setSemanticWeight(config.rules.semantic_weight);
-    setLexicalEnabled(config.rules.lexical_enabled);
-    setSemanticEnabled(config.rules.semantic_enabled);
-    setCandidateLimit(config.rules.semantic_candidate_limit);
-    setPublicEnabled(config.public_search_enabled);
+    applyConfigToEditorDraft(config);
     setEditingVersion(item.config_version);
+    setDiffTargetVersion(null);
+    setDiffBaseVersion("current");
     setShowEditorForm(true);
     selectEngine(config.category_id, {
       notifyParent: true,
@@ -670,6 +853,8 @@ export default function PlatformPanel({
 
   const startNewEngine = () => {
     setEditingVersion(null);
+    setDiffTargetVersion(null);
+    setDiffBaseVersion("current");
     setCategoryId("new_engine");
     setDisplayName("New Search Engine");
     setDescription("Configurable BONC search engine");
@@ -686,6 +871,8 @@ export default function PlatformPanel({
     setSourceFilters([]);
     setFields(INITIAL_FIELDS.map(normalizeLoadedFieldConfig));
     setSynonymText("");
+    setInstructions("");
+    setTermBoosts([]);
     setMinScore(20);
     setHighConfidenceScore(75);
     setLexicalWeight(0.65);
@@ -897,6 +1084,12 @@ export default function PlatformPanel({
       );
       return;
     }
+    if (termBoostDiagnostics.errors.length > 0) {
+      setError(
+        `Fix term boost rule issues before saving: ${termBoostDiagnostics.errors.join("; ")}`,
+      );
+      return;
+    }
     if (publicEnabled) {
       const confirmed = window.confirm(
         `You have enabled "Public Search" for "${displayName}" (${categoryId}). Confirm that this category contains only approved public data and no private profile records.`,
@@ -907,37 +1100,7 @@ export default function PlatformPanel({
     setError("");
     setNotice("");
     try {
-      const config: PlatformCategoryConfig = {
-        category_id: categoryId.trim().toLowerCase(),
-        display_name: displayName.trim(),
-        description: description.trim(),
-        source:
-          sourceType === "push"
-            ? { type: "push" }
-            : {
-                type: "sqlserver",
-                connection_env: connectionEnv.trim(),
-                schema: schema.trim(),
-                table: table.trim(),
-                id_column: idColumn.trim(),
-                max_records: maxRecords,
-                filters: sourceFilters,
-              },
-        fields: fields.map(normalizeLoadedFieldConfig),
-        synonyms: synonymDiagnostics.groups,
-        rules: {
-          ...DEFAULT_RULES,
-          lexical_enabled: lexicalEnabled,
-          semantic_enabled: semanticEnabled,
-          semantic_min_score: minScore,
-          semantic_high_confidence_score: highConfidenceScore,
-          semantic_candidate_limit: candidateLimit,
-          lexical_weight: lexicalWeight,
-          semantic_weight: semanticWeight,
-        },
-        active: engineActive,
-        public_search_enabled: publicEnabled,
-      };
+      const config = buildDraftCategoryConfig();
       const saved =
         editingVersion === null
           ? await createPlatformCategory(config)
@@ -950,7 +1113,9 @@ export default function PlatformPanel({
       setNotice(
         editingVersion === null
           ? `Engine "${saved.config.display_name}" created (v${saved.config_version}). Next, sync its data source or ingest documents.`
-          : `Engine "${saved.config.display_name}" updated to config v${saved.config_version}. Re-sync if source mappings changed.`,
+          : saved.index_rebuild_required === false
+            ? `Engine "${saved.config.display_name}" updated to config v${saved.config_version} (index v${saved.index_version} preserved — query-time update, no re-indexing required).`
+            : `Engine "${saved.config.display_name}" updated to config v${saved.config_version} (index v${saved.index_version}). Re-sync if source mappings changed.`,
       );
       setEditingVersion(saved.config_version);
       setChangeReason("");
@@ -1071,9 +1236,19 @@ export default function PlatformPanel({
     }
   };
 
+  const hasDraftForSelectedEngine = Boolean(
+    showEditorForm &&
+      selectedCategory &&
+      categoryId.trim().toLowerCase() === selectedCategory.trim().toLowerCase(),
+  );
+
+  const activeTestingFields =
+    testSearchMode === "draft" && hasDraftForSelectedEngine
+      ? fields
+      : (selectedRecord?.config.fields ?? []);
+
   const addSearchFilter = () => {
-    const filterableFields =
-      selectedRecord?.config.fields.filter((field) => field.filterable) ?? [];
+    const filterableFields = activeTestingFields.filter((field) => field.filterable);
     if (!filterableFields.length) {
       setError(
         "This engine has no filterable fields configured. Enable Filterable on a field first.",
@@ -1102,18 +1277,87 @@ export default function PlatformPanel({
     );
   };
 
+  const draftDiffFromLive = useMemo(() => {
+    if (!hasDraftForSelectedEngine || !selectedRecord) return null;
+    return computeCategoryConfigDiff(selectedRecord.config, buildDraftCategoryConfig());
+  }, [buildDraftCategoryConfig, hasDraftForSelectedEngine, selectedRecord]);
+
+  const activeDiffSummary = useMemo(() => {
+    if (diffTargetVersion === null) return null;
+    const targetItem = categoryHistory.find(
+      (item) => item.config_version === diffTargetVersion,
+    );
+    if (!targetItem) return null;
+
+    let baseConfig: PlatformCategoryConfig | null = null;
+    let baseLabel = "";
+    if (diffBaseVersion === "current") {
+      const currentSaved = categories.find(
+        (c) => c.config.category_id === categoryId.trim().toLowerCase(),
+      );
+      if (currentSaved) {
+        baseConfig = currentSaved.config;
+        baseLabel = `Current Saved v${currentSaved.config_version}`;
+      }
+    } else {
+      const baseItem = categoryHistory.find(
+        (item) => item.config_version === diffBaseVersion,
+      );
+      if (baseItem) {
+        baseConfig = baseItem.config;
+        baseLabel = `v${baseItem.config_version}`;
+      }
+    }
+    if (!baseConfig) return null;
+
+    return {
+      baseLabel,
+      targetVersion: targetItem.config_version,
+      diff: computeCategoryConfigDiff(baseConfig, targetItem.config),
+    };
+  }, [categories, categoryHistory, categoryId, diffBaseVersion, diffTargetVersion]);
+
   const executeTestSearch = useCallback(
-    async (nextPage = 1, explicitQuery?: string, explicitCategory?: string) => {
+    async (
+      nextPage = 1,
+      explicitQuery?: string,
+      explicitCategory?: string,
+      explicitMode?: TestingSearchMode,
+    ) => {
       const targetCategory = explicitCategory || selectedCategoryRef.current;
       const searchText = (explicitQuery ?? query).trim();
+      const effectiveMode = explicitMode ?? testSearchMode;
       if (!targetCategory || !searchText) return;
+      if (effectiveMode === "draft") {
+        if (!hasDraftForSelectedEngine) {
+          setError(
+            "Load this engine into the editor draft first before running a Draft Preview search.",
+          );
+          return;
+        }
+        if (synonymDiagnostics.overlaps.length > 0) {
+          setError(
+            `Resolve overlapping synonym terms before previewing draft: ${synonymDiagnostics.overlaps.join("; ")}`,
+          );
+          return;
+        }
+        if (termBoostDiagnostics.errors.length > 0) {
+          setError(
+            `Fix term boost rule issues before previewing draft: ${termBoostDiagnostics.errors.join("; ")}`,
+          );
+          return;
+        }
+      }
       const token = searchCoordinatorRef.current.begin(targetCategory);
       setSearching(true);
       setError("");
       const startedAt = performance.now();
       try {
+        const draftConfig =
+          effectiveMode === "draft" ? buildDraftCategoryConfig() : null;
         const targetRecord = resolveSelectedEngineRecord(categories, targetCategory);
-        const selectedFields = targetRecord?.config.fields ?? [];
+        const selectedFields =
+          draftConfig?.fields ?? targetRecord?.config.fields ?? [];
         const cleanFilters = searchFilters.map((item) => {
           const field = selectedFields.find((candidate) => candidate.key === item.field);
           if (!field?.filterable) {
@@ -1146,14 +1390,27 @@ export default function PlatformPanel({
           }
           return { field: item.field, operator, value: item.value };
         });
-        const result = await runPlatformAdminSearch({
-          query: searchText,
-          category: targetCategory,
-          page: nextPage,
-          pageSize: testPageSize,
-          filters: cleanFilters,
-          signal: token.signal,
-        });
+        const result =
+          effectiveMode === "draft" && draftConfig
+            ? await runPlatformDraftPreviewSearch(
+                targetCategory,
+                {
+                  query: searchText,
+                  draft_config: draftConfig,
+                  page: nextPage,
+                  page_size: testPageSize,
+                  filters: cleanFilters,
+                },
+                { signal: token.signal },
+              )
+            : await runPlatformAdminSearch({
+                query: searchText,
+                category: targetCategory,
+                page: nextPage,
+                pageSize: testPageSize,
+                filters: cleanFilters,
+                signal: token.signal,
+              });
         if (
           !searchCoordinatorRef.current.isCurrent(token) ||
           !isSearchResultForActiveEngine(result, targetCategory)
@@ -1172,7 +1429,9 @@ export default function PlatformPanel({
         setError(
           getError(
             e,
-            "Search test failed. Ensure the category is active and has synced or ingested documents.",
+            effectiveMode === "draft"
+              ? "Draft preview search failed. Check draft field/rule validation and ensure the engine has indexed documents."
+              : "Search test failed. Ensure the category is active and has synced or ingested documents.",
           ),
         );
       } finally {
@@ -1181,13 +1440,115 @@ export default function PlatformPanel({
         }
       }
     },
-    [categories, query, searchFilters, testPageSize],
+    [
+      buildDraftCategoryConfig,
+      categories,
+      hasDraftForSelectedEngine,
+      query,
+      searchFilters,
+      synonymDiagnostics.overlaps,
+      termBoostDiagnostics.errors,
+      testPageSize,
+      testSearchMode,
+    ],
   );
 
   const runTestSearch = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     await executeTestSearch(1);
   };
+
+  const handleTestFeedbackDraftChange = useCallback(
+    (key: string, draft: ResultTestFeedbackDraft) => {
+      setTestFeedbackDrafts((prev) => ({ ...prev, [key]: draft }));
+      setTestFeedbackStatus((prev) => ({ ...prev, [key]: "idle" }));
+      setTestFeedbackErrors((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleSubmitTestFeedback = useCallback(
+    async (payload: PlatformTestFeedbackUpsertRequest) => {
+      const targetCategory = selectedCategoryRef.current;
+      if (!targetCategory) return;
+      const key = buildTestFeedbackKey({
+        query: payload.query,
+        documentId: payload.document_id,
+        configVersion: payload.config_version,
+        indexVersion: payload.index_version,
+      });
+      const token = testFeedbackSaveCoordinatorRef.current.begin(targetCategory, key);
+      setTestFeedbackDrafts((prev) => ({
+        ...prev,
+        [key]: { isRelevant: payload.is_relevant, note: payload.note ?? "" },
+      }));
+      setTestFeedbackSubmitting((prev) => ({ ...prev, [key]: true }));
+      setTestFeedbackStatus((prev) => ({ ...prev, [key]: "saving" }));
+      setTestFeedbackErrors((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+
+      try {
+        const saved = await upsertPlatformTestFeedback(targetCategory, payload, {
+          signal: token.signal,
+        });
+        if (
+          !testFeedbackSaveCoordinatorRef.current.isCurrent(token) ||
+          !isTestFeedbackForActiveEngine(saved, targetCategory)
+        ) {
+          return;
+        }
+        setTestFeedbackDrafts((prev) => ({
+          ...prev,
+          [key]: { isRelevant: saved.is_relevant, note: saved.note ?? "" },
+        }));
+        setTestFeedbackStatus((prev) => ({ ...prev, [key]: "saved" }));
+        setTestFeedbackList((prev) => upsertTestFeedbackInList(prev, saved));
+      } catch (e) {
+        if (
+          !testFeedbackSaveCoordinatorRef.current.isCurrent(token) ||
+          isAbortError(e)
+        ) {
+          return;
+        }
+        setTestFeedbackStatus((prev) => ({ ...prev, [key]: "error" }));
+        setTestFeedbackErrors((prev) => ({
+          ...prev,
+          [key]: getError(e, "Unable to save tester evaluation."),
+        }));
+      } finally {
+        if (testFeedbackSaveCoordinatorRef.current.isCurrent(token)) {
+          setTestFeedbackSubmitting((prev) => ({ ...prev, [key]: false }));
+          testFeedbackSaveCoordinatorRef.current.finish(token);
+        }
+      }
+    },
+    [],
+  );
+
+  const filteredTestFeedbackItems = useMemo(() => {
+    const items = testFeedbackList?.items ?? [];
+    const filterTerm = testFeedbackFilterQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (testFeedbackFilterVerdict === "relevant" && !item.is_relevant) return false;
+      if (testFeedbackFilterVerdict === "not_relevant" && item.is_relevant) return false;
+      if (!filterTerm) return true;
+      return (
+        item.query.toLowerCase().includes(filterTerm) ||
+        item.document_id.toLowerCase().includes(filterTerm) ||
+        (item.note || "").toLowerCase().includes(filterTerm) ||
+        (item.created_by || "").toLowerCase().includes(filterTerm)
+      );
+    });
+  }, [testFeedbackFilterQuery, testFeedbackFilterVerdict, testFeedbackList]);
 
   const combinedFeedbackItems = useMemo(() => {
     const rows: Array<PlatformFeedbackItem & { category_id: string }> = [];
@@ -2286,6 +2647,18 @@ export default function PlatformPanel({
                         />
                         Allow Result Filters (filterable)
                       </label>
+                      <label className="platform-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={field.public_visible !== false}
+                          onChange={(e) =>
+                            updateField(index, {
+                              public_visible: e.target.checked,
+                            })
+                          }
+                        />
+                        Publicly Visible (public_visible)
+                      </label>
                       <button
                         type="button"
                         className="secondary-button danger-button"
@@ -2335,7 +2708,107 @@ export default function PlatformPanel({
 
                 <div className="settings-section-title">
                   <div>
-                    <h3>4. Retrieval, Fusion &amp; Access Rules</h3>
+                    <h3>4. Engine Search Instructions &amp; Term Boost Rules</h3>
+                    <p>
+                      Document search tuning instructions for this engine and add
+                      deterministic per-term score boosts (+0.5 to +20) or demotions
+                      (-20 to -0.5). Editing instructions or term boosts updates
+                      immediately at query time without re-embedding documents.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={addTermBoost}
+                    disabled={termBoosts.length >= 50}
+                  >
+                    + Add Term Boost ({termBoosts.length}/50)
+                  </button>
+                </div>
+                <label className="setting-field wide">
+                  <span>
+                    Engine Search Instructions ({instructions.length}/2000 chars)
+                  </span>
+                  <textarea
+                    className="platform-json-input"
+                    rows={4}
+                    maxLength={2000}
+                    value={instructions}
+                    onChange={(e) => setInstructions(e.target.value)}
+                    placeholder="Optional admin search guidance, ranking conventions, or domain notes stored with this config version…"
+                  />
+                </label>
+
+                {termBoosts.length > 0 && (
+                  <div className="term-boost-list">
+                    {termBoosts.map((rule, index) => (
+                      <div className="term-boost-row" key={`tb-${index}`}>
+                        <label className="setting-field">
+                          <span>Term / Phrase</span>
+                          <input
+                            type="text"
+                            maxLength={100}
+                            value={rule.term}
+                            placeholder="e.g. fastapi, senior, intern"
+                            onChange={(e) =>
+                              updateTermBoost(index, { term: e.target.value })
+                            }
+                          />
+                        </label>
+                        <label className="setting-field">
+                          <span>Boost (-20 to +20)</span>
+                          <input
+                            type="number"
+                            min={-20}
+                            max={20}
+                            step={0.5}
+                            value={rule.boost}
+                            onChange={(e) =>
+                              updateTermBoost(index, {
+                                boost: Number(e.target.value),
+                              })
+                            }
+                          />
+                        </label>
+                        <label className="setting-field">
+                          <span>Target Field (Optional)</span>
+                          <select
+                            value={rule.field_key || ""}
+                            onChange={(e) =>
+                              updateTermBoost(index, {
+                                field_key: e.target.value || null,
+                              })
+                            }
+                          >
+                            <option value="">All searchable fields</option>
+                            {fields.map((f) => (
+                              <option key={f.key} value={f.key}>
+                                {f.label} ({f.key})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          className="secondary-button danger-button"
+                          onClick={() => removeTermBoost(index)}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {termBoostDiagnostics.errors.length > 0 && (
+                  <small style={{ color: "var(--danger)", fontWeight: 600 }}>
+                    ⚠ Term Boost validation:{" "}
+                    {termBoostDiagnostics.errors.join(" · ")}
+                  </small>
+                )}
+
+                <div className="settings-section-title">
+                  <div>
+                    <h3>5. Retrieval, Fusion &amp; Access Rules</h3>
                     <p>
                       Configure BM25F lexical and FAISS semantic retrieval weights and
                       privacy controls.
@@ -2551,18 +3024,29 @@ export default function PlatformPanel({
                             type="button"
                             className="secondary-button"
                             onClick={() => {
-                              setFields(item.config.fields.map(normalizeLoadedFieldConfig));
-                              setSynonymText(
-                                (item.config.synonyms || [])
-                                  .map((g) => g.terms.join(", "))
-                                  .join("\n"),
+                              setDiffTargetVersion((current) =>
+                                current === item.config_version
+                                  ? null
+                                  : item.config_version,
                               );
+                            }}
+                          >
+                            {diffTargetVersion === item.config_version
+                              ? "Hide Diff"
+                              : "Compare Diff"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => {
+                              applyConfigToEditorDraft(item.config);
                               setChangeReason(
-                                `Restored field/synonym settings from config v${item.config_version}`,
+                                `Restored complete configuration from config v${item.config_version}`,
                               );
                               setNotice(
-                                `Loaded fields and synonyms from v${item.config_version} into the editor draft. Click Save Configuration to persist as a new version.`,
+                                `Loaded complete configuration from v${item.config_version} into the editor draft (metadata, source, fields, synonyms, instructions, term boosts, rules, and access flags). Preview or click Save Configuration to persist as a new version.`,
                               );
+                              setError("");
                             }}
                           >
                             Load into Draft
@@ -2587,6 +3071,109 @@ export default function PlatformPanel({
                       </article>
                     );
                   })}
+                  {activeDiffSummary && (
+                    <div
+                      className="version-diff-box"
+                      role="region"
+                      aria-label="Configuration Version Diff"
+                    >
+                      <div className="version-diff-header">
+                        <div>
+                          <strong>
+                            Diff: {activeDiffSummary.baseLabel} → v
+                            {activeDiffSummary.targetVersion}
+                          </strong>{" "}
+                          <span
+                            className={`badge ${activeDiffSummary.diff.requiresIndexRebuild ? "badge-warn" : "badge-ok"}`}
+                          >
+                            {activeDiffSummary.diff.requiresIndexRebuild
+                              ? "Index Rebuild Required"
+                              : "Query-Time Only (No Re-Index)"}
+                          </span>
+                        </div>
+                        <div className="version-diff-controls">
+                          <label className="setting-field">
+                            <span>Compare Against</span>
+                            <select
+                              value={String(diffBaseVersion)}
+                              onChange={(e) =>
+                                setDiffBaseVersion(
+                                  e.target.value === "current"
+                                    ? "current"
+                                    : Number(e.target.value),
+                                )
+                              }
+                            >
+                              <option value="current">
+                                Current Saved (v{editingVersion ?? "—"})
+                              </option>
+                              {categoryHistory.map((h) => (
+                                <option key={h.history_id} value={String(h.config_version)}>
+                                  History v{h.config_version}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => setDiffTargetVersion(null)}
+                          >
+                            Close Diff
+                          </button>
+                        </div>
+                      </div>
+                      {!activeDiffSummary.diff.hasChanges ? (
+                        <div className="version-diff-empty">
+                          No differences between {activeDiffSummary.baseLabel} and v
+                          {activeDiffSummary.targetVersion}.
+                        </div>
+                      ) : (
+                        <div className="version-diff-list">
+                          {activeDiffSummary.diff.changes.map((change, idx) => (
+                            <div
+                              className="version-diff-row"
+                              key={`${change.section}-${change.label}-${idx}`}
+                            >
+                              <span
+                                className={`badge ${
+                                  change.kind === "added"
+                                    ? "badge-ok"
+                                    : change.kind === "removed"
+                                      ? "badge-danger"
+                                      : "badge-info"
+                                }`}
+                              >
+                                {change.kind.toUpperCase()}
+                              </span>
+                              <span className="version-diff-label">
+                                <strong>{change.label}</strong>
+                                {change.requiresIndexRebuild ? (
+                                  <small> · rebuilds index</small>
+                                ) : null}
+                              </span>
+                              <span className="version-diff-values">
+                                {change.before !== undefined && (
+                                  <code className="version-diff-before">
+                                    {change.before}
+                                  </code>
+                                )}
+                                {change.before !== undefined &&
+                                  change.after !== undefined && (
+                                    <span className="version-diff-arrow">→</span>
+                                  )}
+                                {change.after !== undefined && (
+                                  <code className="version-diff-after">
+                                    {change.after}
+                                  </code>
+                                )}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {pendingRollbackItem && editingVersion !== null && (
                     <div
                       className="rollback-confirm-box"
@@ -2652,13 +3239,18 @@ export default function PlatformPanel({
       )}
 
       {showTestingSection && (
-        <section className="panel platform-test-panel">
+        <>
+          <section className="panel platform-test-panel">
           <div className="panel-title-row">
             <div>
               <span className="section-kicker">GENERAL SEARCH PLATFORM · ENGINE TESTING</span>
               <h2>Generic Search Engine Testing</h2>
             </div>
-            <span className="method-badge">POST · /api/admin/platform/search</span>
+            <span className="method-badge">
+              {testSearchMode === "draft" && selectedCategory
+                ? `POST · /api/admin/platform/categories/${selectedCategory}/preview-search`
+                : "POST · /api/admin/platform/search"}
+            </span>
           </div>
           <p className="panel-intro">
             Select any configured search engine, execute generic queries with optional typed
@@ -2735,6 +3327,69 @@ export default function PlatformPanel({
             </form>
           )}
 
+          {selectedCategory && (
+            <div className="test-mode-bar" role="group" aria-label="Search Config Mode">
+              <div className="test-mode-toggle">
+                <button
+                  type="button"
+                  className={`test-mode-btn${testSearchMode === "live" ? " active" : ""}`}
+                  aria-pressed={testSearchMode === "live"}
+                  onClick={() => {
+                    setTestSearchMode("live");
+                    setSearchResult(null);
+                  }}
+                >
+                  Live Saved Config
+                </button>
+                <button
+                  type="button"
+                  className={`test-mode-btn${testSearchMode === "draft" ? " active" : ""}`}
+                  aria-pressed={testSearchMode === "draft"}
+                  onClick={() => {
+                    if (!hasDraftForSelectedEngine && selectedRecord) {
+                      applyConfigToEditorDraft(selectedRecord.config);
+                      setEditingVersion(selectedRecord.config_version);
+                      setShowEditorForm(true);
+                    }
+                    setTestSearchMode("draft");
+                    setSearchResult(null);
+                  }}
+                >
+                  Current Unsaved Draft
+                </button>
+              </div>
+              <div className="test-mode-meta">
+                {testSearchMode === "draft" ? (
+                  <>
+                    <span className="badge badge-warn">Draft Dry-Run Mode</span>
+                    <span>
+                      {draftDiffFromLive?.hasChanges
+                        ? `${draftDiffFromLive.changes.length} unsaved change(s) vs live v${selectedRecord?.config_version ?? "—"}${draftDiffFromLive.requiresIndexRebuild ? " · ephemeral index" : " · reuses live index"}`
+                        : "Draft currently matches live config — edit rules in Engines tab to compare."}
+                    </span>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => {
+                        if (!hasDraftForSelectedEngine && selectedRecord) {
+                          loadCategoryForEdit(selectedRecord);
+                        }
+                        onSelectMode?.("engines", selectedCategory);
+                      }}
+                    >
+                      Edit Draft Rules
+                    </button>
+                  </>
+                ) : (
+                  <span>
+                    Searching persisted live config v{selectedRecord?.config_version ?? "—"} (index v
+                    {selectedRecord?.index_version ?? "—"}).
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           <form onSubmit={(event) => void runTestSearch(event)} style={{ marginTop: 14 }}>
             <div className="platform-form-grid">
               <label className="setting-field wide">
@@ -2754,8 +3409,13 @@ export default function PlatformPanel({
                   <h3>Optional Typed Result Filters</h3>
                   <p>
                     Filterable fields configured on{" "}
-                    <strong>{selectedRecord.config.display_name}</strong>:{" "}
-                    {selectedRecord.config.fields
+                    <strong>
+                      {testSearchMode === "draft" && hasDraftForSelectedEngine
+                        ? `${displayName || selectedRecord.config.display_name} (Draft)`
+                        : selectedRecord.config.display_name}
+                    </strong>
+                    :{" "}
+                    {activeTestingFields
                       .filter((f) => f.filterable)
                       .map((f) => `${f.key} (${f.data_type || "text"})`)
                       .join(", ") || "None"}
@@ -2772,8 +3432,9 @@ export default function PlatformPanel({
             )}
 
             {searchFilters.map((filter, index) => {
-              const filterableFields =
-                selectedRecord?.config.fields.filter((field) => field.filterable) ?? [];
+              const filterableFields = activeTestingFields.filter(
+                (field) => field.filterable,
+              );
               const selectedField =
                 filterableFields.find((field) => field.key === filter.field) ??
                 filterableFields[0];
@@ -2906,7 +3567,13 @@ export default function PlatformPanel({
                 className="primary-button"
                 disabled={!selectedCategory || searching}
               >
-                {searching ? "Searching…" : "⌕ Execute Engine Search"}
+                {searching
+                  ? testSearchMode === "draft"
+                    ? "Previewing Draft…"
+                    : "Searching…"
+                  : testSearchMode === "draft"
+                    ? "⌕ Preview Draft Search"
+                    : "⌕ Execute Engine Search"}
               </button>
             </div>
           </form>
@@ -2930,9 +3597,166 @@ export default function PlatformPanel({
               totalTestPages={totalTestPages}
               searching={searching}
               onPageChange={(nextPage) => void executeTestSearch(nextPage)}
+              savedTestFeedbackItems={testFeedbackList?.items}
+              testFeedbackDrafts={testFeedbackDrafts}
+              testFeedbackSubmitting={testFeedbackSubmitting}
+              testFeedbackStatus={testFeedbackStatus}
+              testFeedbackErrors={testFeedbackErrors}
+              onTestFeedbackDraftChange={handleTestFeedbackDraftChange}
+              onSubmitTestFeedback={handleSubmitTestFeedback}
             />
           )}
-        </section>
+          </section>
+
+          {selectedCategory && (
+            <section
+              className="panel platform-test-panel test-eval-panel"
+              aria-label="Tester Evaluations"
+            >
+              <div className="panel-title-row">
+                <div>
+                  <span className="section-kicker">
+                    TESTER EVALUATIONS · searchai.SearchTestFeedback
+                  </span>
+                  <h2>
+                    Tester Evaluations{" "}
+                    <code className="code-pill">{selectedCategory}</code>
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={loadingTestFeedback}
+                  onClick={() => void loadTestFeedback(selectedCategory)}
+                >
+                  {loadingTestFeedback ? "Refreshing…" : "↻ Refresh Evaluations"}
+                </button>
+              </div>
+              <p className="panel-intro">
+                Saved admin/tester relevance ratings and notes for this search engine
+                (isolated from production KPIs and historical{" "}
+                <code>searchai.SearchFeedback</code>). Filter by{" "}
+                <strong>Not Relevant</strong> to review misses while tuning weights,
+                aliases, and synonyms.
+              </p>
+
+              {testFeedbackLoadError && (
+                <div className="inline-error">
+                  <strong>Tester Evaluations</strong>
+                  <span>{testFeedbackLoadError}</span>
+                </div>
+              )}
+
+              <div className="engine-kpi-row" style={{ marginBottom: 16 }}>
+                <div className="engine-kpi">
+                  <span>Total Saved</span>
+                  <strong>{testFeedbackList?.total_count ?? 0}</strong>
+                </div>
+                <div className="engine-kpi">
+                  <span>Relevant</span>
+                  <strong style={{ color: "var(--ok)" }}>
+                    {testFeedbackList?.relevant_count ?? 0}
+                  </strong>
+                </div>
+                <div className="engine-kpi">
+                  <span>Not Relevant</span>
+                  <strong style={{ color: "var(--danger)" }}>
+                    {testFeedbackList?.not_relevant_count ?? 0}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="platform-form-grid" style={{ marginBottom: 16 }}>
+                <label className="setting-field">
+                  <span>Filter by Verdict</span>
+                  <select
+                    value={testFeedbackFilterVerdict}
+                    onChange={(e) =>
+                      setTestFeedbackFilterVerdict(
+                        e.target.value as "all" | "relevant" | "not_relevant",
+                      )
+                    }
+                  >
+                    <option value="all">All Verdicts</option>
+                    <option value="relevant">Relevant Only</option>
+                    <option value="not_relevant">Not Relevant Only</option>
+                  </select>
+                </label>
+                <label className="setting-field wide">
+                  <span>Search by Query, Document ID, or Note</span>
+                  <input
+                    value={testFeedbackFilterQuery}
+                    onChange={(e) => setTestFeedbackFilterQuery(e.target.value)}
+                    placeholder="Filter saved evaluations by query, document ID, or note…"
+                  />
+                </label>
+              </div>
+
+              {loadingTestFeedback && !testFeedbackList ? (
+                <div className="loading-state">
+                  <span className="spinner dark" /> Loading saved tester evaluations…
+                </div>
+              ) : filteredTestFeedbackItems.length === 0 ? (
+                <div className="test-eval-empty">
+                  {(testFeedbackList?.total_count ?? 0) === 0
+                    ? "No tester evaluations saved for this engine yet. Run a search above and rate results as Relevant or Not Relevant."
+                    : "No saved tester evaluations match the active verdict or search filter."}
+                </div>
+              ) : (
+                <div className="table-scroll-wrap">
+                  <table className="audit-table">
+                    <thead>
+                      <tr>
+                        <th>Verdict</th>
+                        <th>Query</th>
+                        <th>Document ID</th>
+                        <th>Note</th>
+                        <th>Rank / Score</th>
+                        <th>Version</th>
+                        <th>Updated &amp; Tester</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredTestFeedbackItems.map((item) => (
+                        <tr key={item.test_feedback_id}>
+                          <td>
+                            <span
+                              className={`badge ${item.is_relevant ? "badge-ok" : "badge-danger"}`}
+                            >
+                              {item.is_relevant ? "Relevant" : "Not Relevant"}
+                            </span>
+                          </td>
+                          <td>
+                            <strong>{item.query}</strong>
+                          </td>
+                          <td>
+                            <code className="doc-id-code">{item.document_id}</code>
+                          </td>
+                          <td className="test-eval-note-cell">
+                            {item.note ? item.note : "—"}
+                          </td>
+                          <td>
+                            {item.result_rank ? `#${item.result_rank}` : "—"}
+                            {item.result_score !== null && item.result_score !== undefined
+                              ? ` (${item.result_score.toFixed(1)} pts)`
+                              : ""}
+                          </td>
+                          <td>
+                            cfg v{item.config_version} · idx v{item.index_version}
+                          </td>
+                          <td>
+                            <div>{formatDate(item.updated_at_utc)}</div>
+                            <small>{item.created_by || "admin"}</small>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )}
+        </>
       )}
 
       {showFeedbackSection && (

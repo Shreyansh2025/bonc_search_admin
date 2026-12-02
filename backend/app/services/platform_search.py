@@ -46,6 +46,7 @@ from app.services.ranking_v2 import (
 
 _STOP_WORDS = {"a", "an", "and", "at", "for", "in", "near", "of", "on", "the", "to", "with"}
 _INDEX_LOCK = threading.RLock()
+_CATEGORY_BUILD_LOCKS: dict[str, threading.Lock] = {}
 
 
 @dataclass
@@ -60,9 +61,19 @@ class CategoryIndex:
     ranking_statistics: dict[str, Any] = field(default_factory=dict)
     config_version: int | None = None
     config_signature: str | None = None
+    index_signature: str | None = None
 
 
 _INDEXES: dict[str, CategoryIndex] = {}
+
+
+def _get_category_build_lock(category_id: str) -> threading.Lock:
+    with _INDEX_LOCK:
+        lock = _CATEGORY_BUILD_LOCKS.get(category_id)
+        if lock is None:
+            lock = threading.Lock()
+            _CATEGORY_BUILD_LOCKS[category_id] = lock
+        return lock
 
 
 def _normalise(value: Any) -> str:
@@ -177,6 +188,128 @@ def clear_all_category_indexes(*, cache: dict[str, CategoryIndex] | None = None)
     target_cache = _INDEXES if cache is None else cache
     with _INDEX_LOCK:
         target_cache.clear()
+        if cache is None:
+            _CATEGORY_BUILD_LOCKS.clear()
+
+
+def sync_cached_config_version(
+    category_id: str,
+    *,
+    config_version: int,
+    index_version: int,
+    cache: dict[str, CategoryIndex] | None = None,
+) -> None:
+    """Update cached config_version metadata after a query-time-only update without rebuilding."""
+    target_cache = _INDEXES if cache is None else cache
+    with _INDEX_LOCK:
+        cached = target_cache.get(category_id)
+        if cached is not None and cached.version == int(index_version):
+            cached.config_version = int(config_version)
+
+
+def _has_semantic_fields(config: CategoryConfig) -> bool:
+    return any(
+        field_cfg.searchable and field_cfg.semantic and field_cfg.weight > 0
+        for field_cfg in config.fields
+    )
+
+
+def _has_semantic_values(config: CategoryConfig, documents: list[dict[str, Any]]) -> bool:
+    return any(
+        document.get("fields", {}).get(field_cfg.key) is not None
+        and str(document.get("fields", {}).get(field_cfg.key)).strip()
+        for document in documents
+        for field_cfg in config.fields
+        if field_cfg.searchable and field_cfg.semantic and field_cfg.weight > 0
+    )
+
+
+def _is_cached_index_compatible(
+    cached: CategoryIndex | None,
+    *,
+    version: int,
+    index_signature: str,
+    config: CategoryConfig,
+) -> bool:
+    if cached is None:
+        return False
+    if cached.version != version:
+        return False
+    if cached.index_signature != index_signature:
+        return False
+    if (
+        config.rules.semantic_enabled
+        and cached.vectors_index is None
+        and _has_semantic_fields(config)
+        and _has_semantic_values(config, cached.documents)
+    ):
+        return False
+    return True
+
+
+def _build_category_index(
+    config: CategoryConfig,
+    documents: list[dict[str, Any]],
+    *,
+    version: int,
+    config_version: int | None,
+) -> CategoryIndex:
+    vectors_index = None
+    if (
+        config.rules.semantic_enabled
+        and _has_semantic_fields(config)
+        and _has_semantic_values(config, documents)
+    ):
+        vectors = _build_weighted_semantic_vectors(config, documents)
+        vectors_index = faiss.IndexFlatIP(EMBEDDING_DIM)
+        vectors_index.add(vectors)
+
+    combined_text = lambda doc: _field_text(config, doc)
+    vocabulary = build_vocabulary(documents, combined_text)
+    inverted_index = build_inverted_index(documents, combined_text)
+    field_values: dict[str, set[str]] = {}
+    for field_cfg in config.fields:
+        if not field_cfg.searchable and not field_cfg.filterable:
+            continue
+        if not supports_discrete_field_values(field_cfg):
+            field_values[field_cfg.key] = set()
+            continue
+        values: set[str] = set()
+        for document in documents:
+            raw_value = document.get("fields", {}).get(field_cfg.key)
+            if raw_value is None:
+                continue
+            for clean_item in split_field_values(raw_value):
+                min_value_length = (
+                    1
+                    if field_cfg.role == "skill"
+                    or field_cfg.data_type in {"integer", "number", "boolean"}
+                    else 2
+                )
+                normalized_item = _normalise(clean_item).replace(" ", "")
+                if len(normalized_item) >= min_value_length:
+                    values.add(clean_item)
+        field_values[field_cfg.key] = values
+
+    document_id_lookup: dict[str, set[int]] = {}
+    for position, document in enumerate(documents):
+        raw_id = str(document.get("document_id") or "").strip()
+        if raw_id:
+            document_id_lookup.setdefault(raw_id, set()).add(position)
+
+    return CategoryIndex(
+        version=version,
+        documents=documents,
+        vectors_index=vectors_index,
+        vocabulary=vocabulary,
+        inverted_index=inverted_index,
+        field_values=field_values,
+        document_id_lookup=document_id_lookup,
+        ranking_statistics=build_corpus_statistics(config, documents),
+        config_version=config_version,
+        config_signature=config.model_dump_json(),
+        index_signature=category_store.index_structure_signature(config),
+    )
 
 
 def get_category_index_statuses(
@@ -215,89 +348,55 @@ def _get_category_index(
         if category.get("config_version") is not None
         else None
     )
-    config_signature = config.model_dump_json()
+    index_signature = category_store.index_structure_signature(config)
     target_cache = _INDEXES if cache is None else cache
+
+    # Fast path: reuse compatible warm index without acquiring per-category build lock.
     with _INDEX_LOCK:
         cached = target_cache.get(category_id)
-        if (
-            cached is not None
-            and cached.version == version
-            and cached.config_version == config_version
-            and cached.config_signature == config_signature
+        if _is_cached_index_compatible(
+            cached,
+            version=version,
+            index_signature=index_signature,
+            config=config,
         ):
+            assert cached is not None
+            if config_version is not None and cached.config_version != config_version:
+                cached.config_version = config_version
             return cached
 
-    documents = category_store.list_documents(category_id)
-    if not documents:
-        raise ValueError(
-            f"Category '{category_id}' has no indexed documents. Sync or ingest data first."
+    # Slow path: double-checked per-category lock prevents duplicate FAISS rebuilds
+    # under concurrent searches while leaving other categories completely unblocked.
+    build_lock = _get_category_build_lock(category_id)
+    with build_lock:
+        with _INDEX_LOCK:
+            cached = target_cache.get(category_id)
+            if _is_cached_index_compatible(
+                cached,
+                version=version,
+                index_signature=index_signature,
+                config=config,
+            ):
+                assert cached is not None
+                if config_version is not None and cached.config_version != config_version:
+                    cached.config_version = config_version
+                return cached
+
+        documents = category_store.list_documents(category_id)
+        if not documents:
+            raise ValueError(
+                f"Category '{category_id}' has no indexed documents. Sync or ingest data first."
+            )
+
+        built = _build_category_index(
+            config,
+            documents,
+            version=version,
+            config_version=config_version,
         )
-
-    vectors_index = None
-    has_semantic_fields = any(
-        field_cfg.searchable and field_cfg.semantic and field_cfg.weight > 0
-        for field_cfg in config.fields
-    )
-    has_semantic_values = any(
-        document.get("fields", {}).get(field_cfg.key) is not None
-        and str(document.get("fields", {}).get(field_cfg.key)).strip()
-        for document in documents
-        for field_cfg in config.fields
-        if field_cfg.searchable and field_cfg.semantic and field_cfg.weight > 0
-    )
-    if config.rules.semantic_enabled and has_semantic_fields and has_semantic_values:
-        vectors = _build_weighted_semantic_vectors(config, documents)
-        vectors_index = faiss.IndexFlatIP(EMBEDDING_DIM)
-        vectors_index.add(vectors)
-
-    combined_text = lambda doc: _field_text(config, doc)
-    vocabulary = build_vocabulary(documents, combined_text)
-    inverted_index = build_inverted_index(documents, combined_text)
-    field_values: dict[str, set[str]] = {}
-    for field_cfg in config.fields:
-        if not field_cfg.searchable and not field_cfg.filterable:
-            continue
-        if not supports_discrete_field_values(field_cfg):
-            field_values[field_cfg.key] = set()
-            continue
-        values: set[str] = set()
-        for document in documents:
-            raw_value = document.get("fields", {}).get(field_cfg.key)
-            if raw_value is None:
-                continue
-            for clean_item in split_field_values(raw_value):
-                min_value_length = (
-                    1
-                    if field_cfg.role == "skill"
-                    or field_cfg.data_type in {"integer", "number", "boolean"}
-                    else 2
-                )
-                normalized_item = _normalise(clean_item).replace(" ", "")
-                if len(normalized_item) >= min_value_length:
-                    values.add(clean_item)
-        field_values[field_cfg.key] = values
-
-    document_id_lookup: dict[str, set[int]] = {}
-    for position, document in enumerate(documents):
-        raw_id = str(document.get("document_id") or "").strip()
-        if raw_id:
-            document_id_lookup.setdefault(raw_id, set()).add(position)
-
-    built = CategoryIndex(
-        version=version,
-        documents=documents,
-        vectors_index=vectors_index,
-        vocabulary=vocabulary,
-        inverted_index=inverted_index,
-        field_values=field_values,
-        document_id_lookup=document_id_lookup,
-        ranking_statistics=build_corpus_statistics(config, documents),
-        config_version=config_version,
-        config_signature=config_signature,
-    )
-    with _INDEX_LOCK:
-        target_cache[category_id] = built
-    return built
+        with _INDEX_LOCK:
+            target_cache[category_id] = built
+        return built
 
 
 def _query_understanding(
@@ -806,38 +905,82 @@ def _preferred_constraint_bonus(
     return round(6.0 * matched_weight / total_weight, 2) if total_weight else 0.0
 
 
-def search_category(
+def _term_boost_adjustment(
+    document: dict[str, Any],
+    config: CategoryConfig,
+) -> tuple[float, list[dict[str, Any]]]:
+    """Apply deterministic per-term boost or demotion rules to a matched candidate."""
+    rules = getattr(config, "term_boosts", None) or []
+    if not rules:
+        return 0.0, []
+
+    values = document.get("fields", {})
+    searchable_fields = [field_cfg for field_cfg in config.fields if field_cfg.searchable]
+    field_map = {field_cfg.key: field_cfg for field_cfg in config.fields}
+    total_boost = 0.0
+    matched_rules: list[dict[str, Any]] = []
+
+    for rule in rules:
+        target_fields = (
+            [field_map[rule.field_key]]
+            if rule.field_key is not None and rule.field_key in field_map
+            else searchable_fields
+        )
+        matched_in: list[str] = []
+        for field_cfg in target_fields:
+            raw_val = values.get(field_cfg.key)
+            if raw_val is None:
+                continue
+            norm_val = _normalise(raw_val)
+            if norm_val and _contains_phrase(norm_val, rule.term):
+                matched_in.append(field_cfg.key)
+        if matched_in:
+            delta = float(rule.boost)
+            total_boost += delta
+            matched_rules.append(
+                {
+                    "term": rule.term,
+                    "field_key": rule.field_key,
+                    "matched_fields": matched_in,
+                    "boost": round(delta, 2),
+                }
+            )
+    return round(total_boost, 2), matched_rules
+
+
+def _execute_search_with_index(
     *,
     query: str,
     category_id: str,
+    config: CategoryConfig,
+    index: CategoryIndex,
+    config_version: int,
     page: int = 1,
     page_size: int = 10,
     filters: list[dict[str, Any]] | None = None,
-    cache: dict[str, CategoryIndex] | None = None,
-    category: dict[str, Any] | None = None,
+    public_only: bool = False,
 ) -> dict[str, Any]:
-    """Search one category with shared BM25F retrieval and hybrid rank fusion."""
-    if category is None:
-        category = category_store.get_category(category_id)
-    else:
-        loaded_config = category.get("config")
-        if loaded_config is None or loaded_config.category_id != category_id:
-            raise ValueError(
-                f"Preloaded category does not match requested category_id '{category_id}'"
-            )
-    config: CategoryConfig = category["config"]
-    if category["status"] != "active" or not config.active:
-        raise ValueError(f"Category '{category_id}' is not active")
-
-    index = (
-        _get_category_index(category)
-        if cache is None
-        else _get_category_index(category, cache=cache)
+    """Execute hybrid BM25F + FAISS + RRF + term-boost search against a prepared index."""
+    public_field_keys: set[str] | None = (
+        {
+            field_cfg.key
+            for field_cfg in config.fields
+            if getattr(field_cfg, "public_visible", True)
+        }
+        if public_only
+        else None
     )
     docs = index.documents
     understanding = interpret_query(query, config, field_values=index.field_values)
     lexical_query = correct_query(understanding["lexical_query"], index.vocabulary)
     explicit_filters = filters or []
+    if public_field_keys is not None:
+        for item in explicit_filters:
+            filter_field = str(item.get("field", "")).strip()
+            if filter_field and filter_field not in public_field_keys:
+                raise ValueError(
+                    f"Field '{filter_field}' is not available for public search filtering"
+                )
     eligible_positions, filter_info = _apply_result_filters(
         docs, config, understanding.get("constraints", []), explicit_filters
     )
@@ -1067,11 +1210,41 @@ def search_category(
         else:
             base_score = semantic_score
 
-        score = min(100.0, base_score + preferred_bonus)
-        if score <= 0:
+        if not exact_identifier_match and base_score <= 0 and preferred_bonus <= 0:
             continue
 
-        ranking_signals = {
+        if exact_identifier_match:
+            term_boost_total, matched_term_boosts = 0.0, []
+            score = 100.0
+        else:
+            term_boost_total, matched_term_boosts = _term_boost_adjustment(
+                document, config
+            )
+            score = max(0.0, min(100.0, base_score + preferred_bonus + term_boost_total))
+
+        exposed_matched_fields = (
+            [
+                key
+                for key in matched_fields
+                if key == "document_id" or key in public_field_keys
+            ]
+            if public_field_keys is not None
+            else matched_fields
+        )
+        raw_matched_term_fields = lexical_details.get("matched_term_fields", {})
+        exposed_matched_term_fields = (
+            {
+                term: [
+                    key
+                    for key in field_list
+                    if key == "document_id" or key in public_field_keys
+                ]
+                for term, field_list in raw_matched_term_fields.items()
+            }
+            if public_field_keys is not None
+            else raw_matched_term_fields
+        )
+        ranking_signals: dict[str, Any] = {
             "engine": "bm25f_rrf_v2",
             "fusion": "rrf" if hybrid_available else "single_channel",
             "lexical_rank": lexical_rank,
@@ -1080,7 +1253,7 @@ def search_category(
             "query_term_coverage": lexical_details["query_term_coverage"],
             "matched_terms": lexical_details["matched_terms"],
             "missing_terms": lexical_details["missing_terms"],
-            "matched_term_fields": lexical_details.get("matched_term_fields", {}),
+            "matched_term_fields": exposed_matched_term_fields,
             "title_coverage": lexical_details.get("title_coverage", 0.0),
             "non_semantic_title_coverage": lexical_details.get(
                 "non_semantic_title_coverage", 0.0
@@ -1089,18 +1262,43 @@ def search_category(
             "rrf_score": round(raw_rrf, 2),
             "rank_fusion_score": round(base_score, 2),
             "constraint_boost": preferred_bonus,
+            "term_boost": term_boost_total,
         }
+        if matched_term_boosts:
+            if public_field_keys is not None:
+                exposed_term_boosts = [
+                    {
+                        **entry,
+                        "matched_fields": [
+                            k for k in entry.get("matched_fields", []) if k in public_field_keys
+                        ],
+                    }
+                    for entry in matched_term_boosts
+                    if entry.get("field_key") is None
+                    or entry.get("field_key") in public_field_keys
+                ]
+                if exposed_term_boosts:
+                    ranking_signals["matched_term_boosts"] = exposed_term_boosts
+            else:
+                ranking_signals["matched_term_boosts"] = matched_term_boosts
+
+        doc_fields = document.get("fields", {})
+        exposed_fields = (
+            {k: v for k, v in doc_fields.items() if k in public_field_keys}
+            if public_field_keys is not None
+            else doc_fields
+        )
         result = {
             "id": document["document_id"],
             "title": document.get("title") or document["document_id"],
-            "fields": document.get("fields", {}),
+            "fields": exposed_fields,
             "metadata": document.get("metadata", {}),
             "score": round(score, 2),
             "lexical_score": round(lexical_score, 2),
             "phrase_score": round(lexical_details["phrase_score"], 2),
             "semantic_score": round(semantic_score, 2),
             "preferred_filter_bonus": preferred_bonus,
-            "matched_fields": matched_fields,
+            "matched_fields": exposed_matched_fields,
             "ranking_signals": ranking_signals,
             "exact_identifier_match": exact_identifier_match,
             "category": category_id,
@@ -1119,34 +1317,191 @@ def search_category(
     )
     total = len(scored)
     offset = (page - 1) * page_size
+    if public_field_keys is not None:
+        exposed_matched_values = {
+            k: v
+            for k, v in understanding.get("matched_values", {}).items()
+            if k in public_field_keys
+        }
+        exposed_understanding = {
+            **understanding,
+            "field_hints": {
+                k: v
+                for k, v in understanding.get("field_hints", {}).items()
+                if k in public_field_keys
+            },
+            "matched_aliases": {
+                k: v
+                for k, v in understanding.get("matched_aliases", {}).items()
+                if k in public_field_keys
+            },
+            "matched_fields": {
+                k: v
+                for k, v in understanding.get("matched_fields", {}).items()
+                if k in public_field_keys
+            },
+            "matched_values": exposed_matched_values,
+            "constraints": [
+                c
+                for c in understanding.get("constraints", [])
+                if c.get("field") in public_field_keys
+            ],
+        }
+        exposed_filter_info = {
+            **filter_info,
+            "automatic_filters": [
+                c
+                for c in filter_info.get("automatic_filters", [])
+                if c.get("field") in public_field_keys
+            ],
+        }
+    else:
+        exposed_understanding = understanding
+        exposed_filter_info = filter_info
+
     return {
         "query": query,
         "category": category_id,
-        "query_understanding": understanding,
+        "query_understanding": exposed_understanding,
         "query_plan": {
-            "query_type": understanding["query_type"],
-            "matched_aliases": understanding["matched_aliases"],
-            "matched_values": understanding["matched_values"],
-            "constraints": understanding["constraints"],
-            "unmatched_tokens": understanding["unmatched_tokens"],
+            "query_type": exposed_understanding["query_type"],
+            "matched_aliases": exposed_understanding["matched_aliases"],
+            "matched_values": exposed_understanding["matched_values"],
+            "constraints": exposed_understanding["constraints"],
+            "unmatched_tokens": exposed_understanding["unmatched_tokens"],
             "lexical_query": lexical_query,
             "expanded_lexical_query": expanded_lexical_query,
             "synonym_expansions": synonym_expansions,
             "semantic_query": query,
-            **filter_info,
+            **exposed_filter_info,
             "ranking_engine": "bm25f_rrf_v2",
             "ranking_fusion": "reciprocal_rank_fusion" if hybrid_available else "single_channel",
             "lexical_candidates": len(lexical_order),
             "semantic_candidates_kept": len(semantic_order),
             "semantic_candidates_rejected": semantic_rejected_count,
             "semantic_high_confidence_score": config.rules.semantic_high_confidence_score,
-            "explanation": understanding["explanation"],
+            "explanation": exposed_understanding["explanation"],
         },
         "corrected_query": lexical_query,
         "data": scored[offset : offset + page_size],
         "total_count": total,
         "page": page,
         "page_size": page_size,
-        "config_version": int(category["config_version"]),
+        "config_version": int(config_version),
         "index_version": index.version,
     }
+
+
+def search_category(
+    *,
+    query: str,
+    category_id: str,
+    page: int = 1,
+    page_size: int = 10,
+    filters: list[dict[str, Any]] | None = None,
+    cache: dict[str, CategoryIndex] | None = None,
+    category: dict[str, Any] | None = None,
+    public_only: bool = False,
+) -> dict[str, Any]:
+    """Search one category with shared BM25F retrieval and hybrid rank fusion."""
+    if category is None:
+        category = category_store.get_category(category_id)
+    else:
+        loaded_config = category.get("config")
+        if loaded_config is None or loaded_config.category_id != category_id:
+            raise ValueError(
+                f"Preloaded category does not match requested category_id '{category_id}'"
+            )
+    config: CategoryConfig = category["config"]
+    if category["status"] != "active" or not config.active:
+        raise ValueError(f"Category '{category_id}' is not active")
+
+    index = (
+        _get_category_index(category)
+        if cache is None
+        else _get_category_index(category, cache=cache)
+    )
+    return _execute_search_with_index(
+        query=query,
+        category_id=category_id,
+        config=config,
+        index=index,
+        config_version=int(category["config_version"]),
+        page=page,
+        page_size=page_size,
+        filters=filters,
+        public_only=public_only,
+    )
+
+
+def preview_search_category(
+    *,
+    query: str,
+    category_id: str,
+    draft_config: CategoryConfig,
+    page: int = 1,
+    page_size: int = 10,
+    filters: list[dict[str, Any]] | None = None,
+    cache: dict[str, CategoryIndex] | None = None,
+) -> dict[str, Any]:
+    """Execute a dry-run search against an unsaved draft config without mutating live state.
+
+    Reuses the live cached index read-only when index structure matches; otherwise
+    builds an ephemeral in-memory index that is never stored into ``_INDEXES``.
+    """
+    if draft_config.category_id != category_id:
+        raise ValueError("draft_config.category_id must match category_id")
+
+    live_category = category_store.get_category(category_id)
+    live_config_version = int(live_category["config_version"])
+    live_index_version = int(live_category["index_version"])
+    draft_index_signature = category_store.index_structure_signature(draft_config)
+    target_cache = _INDEXES if cache is None else cache
+
+    reused_live_index = False
+    cached_docs: list[dict[str, Any]] | None = None
+    index: CategoryIndex | None = None
+
+    with _INDEX_LOCK:
+        cached = target_cache.get(category_id)
+        if _is_cached_index_compatible(
+            cached,
+            version=live_index_version,
+            index_signature=draft_index_signature,
+            config=draft_config,
+        ):
+            index = cached
+            reused_live_index = True
+        elif cached is not None and cached.version == live_index_version:
+            cached_docs = cached.documents
+
+    if index is None:
+        documents = (
+            cached_docs
+            if cached_docs is not None
+            else category_store.list_documents(category_id)
+        )
+        if not documents:
+            raise ValueError(
+                f"Category '{category_id}' has no indexed documents. Sync or ingest data first."
+            )
+        index = _build_category_index(
+            draft_config,
+            documents,
+            version=live_index_version,
+            config_version=live_config_version,
+        )
+
+    result = _execute_search_with_index(
+        query=query,
+        category_id=category_id,
+        config=draft_config,
+        index=index,
+        config_version=live_config_version,
+        page=page,
+        page_size=page_size,
+        filters=filters,
+    )
+    result["is_draft_preview"] = True
+    result["reused_live_index"] = reused_live_index
+    return result

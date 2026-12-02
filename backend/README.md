@@ -1,6 +1,6 @@
 # BONC General Search Platform & Search Admin Backend
 
-Independent FastAPI backend (`backend/`) running on loopback port `8004`.
+Independent FastAPI backend (`backend/`) running on loopback port `8000`.
 
 ## Package Layout
 
@@ -53,11 +53,11 @@ app/
 cd backend
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8004
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 For fast local checks without eager SentenceTransformer warmup:
 ```powershell
 $env:SEARCH_PLATFORM_WARMUP_EMBEDDING_MODEL="false"
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8004
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```

@@ -5,10 +5,19 @@ import time
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
+from app.config import (
+    get_public_search_rate_limit_requests,
+    get_public_search_rate_limit_window_seconds,
+    is_public_search_rate_limit_enabled,
+)
 from app.logger import logger
 from app.repositories import category_store, observability_store
 from app.schemas.platform import PlatformSearchRequest
 from app.services import platform_search
+from app.services.rate_limiter import (
+    public_search_rate_limiter,
+    resolve_public_rate_limit_key,
+)
 
 router = APIRouter(prefix="/api/platform", tags=["General Search Platform (Public)"])
 
@@ -70,6 +79,27 @@ def public_platform_search(
     error_category: str | None = None
 
     try:
+        if is_public_search_rate_limit_enabled():
+            rate_key = resolve_public_rate_limit_key(
+                request,
+                authenticated_user_id=authenticated_user_id,
+                session_id_hash=session_id_hash,
+            )
+            allowed, retry_after = public_search_rate_limiter.check(
+                rate_key,
+                max_requests=get_public_search_rate_limit_requests(),
+                window_seconds=get_public_search_rate_limit_window_seconds(),
+            )
+            if not allowed:
+                http_status = 429
+                error_code = "http_429_rate_limited"
+                error_category = "validation"
+                raise HTTPException(
+                    status_code=429,
+                    detail="Public search rate limit exceeded. Please retry later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+
         category = category_store.get_category(body.category)
         resolved_category_id = category["config"].category_id
         config_version = category.get("config_version")
@@ -94,6 +124,7 @@ def public_platform_search(
             page_size=body.page_size,
             filters=[item.model_dump() for item in body.filters],
             category=category,
+            public_only=True,
         )
         http_status = 200
         result_count = int(result.get("total_count", len(result.get("data", []))))

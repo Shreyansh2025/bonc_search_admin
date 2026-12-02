@@ -147,16 +147,20 @@ def admin_get_kpi_metrics(
     start_utc: str | None = Query(default=None, max_length=64),
     end_utc: str | None = Query(default=None, max_length=64),
     category: str | None = Query(default=None, max_length=64),
+    include_admin: bool = Query(default=False),
+    surface: Literal["public", "admin", "all"] | None = Query(default=None),
     top_endpoints_limit: int = Query(default=10, ge=1, le=50),
     recent_failures_limit: int = Query(default=20, ge=1, le=100),
     _principal: admin_auth.AdminPrincipal = Depends(_require_analytics_read),
 ):
-    """Return backend-calculated Search KPIs, API 5xx failure monitoring, and feedback summary."""
+    """Return backend-calculated Search KPIs (public-only by default), API 5xx monitoring, and feedback summary."""
     try:
         return observability_store.get_kpi_metrics(
             start_utc=start_utc,
             end_utc=end_utc,
             category=category,
+            include_admin=include_admin,
+            surface=surface,
             top_endpoints_limit=top_endpoints_limit,
             recent_failures_limit=recent_failures_limit,
         )

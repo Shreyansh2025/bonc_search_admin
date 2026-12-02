@@ -8,6 +8,7 @@ This module exclusively owns and accesses the General Search Platform's
   - searchai.SearchFeedback
   - searchai.SearchLogs
   - searchai.ApiRequestLogs
+  - searchai.SearchTestFeedback
 
 Strict isolation guarantees:
   - Never imports ``py-backend/app/shared/db.py``.
@@ -45,6 +46,7 @@ OWNED_PLATFORM_TABLES = frozenset(
         "SearchFeedback",
         "SearchLogs",
         "ApiRequestLogs",
+        "SearchTestFeedback",
     }
 )
 FORBIDDEN_LEGACY_TABLES = frozenset(
@@ -338,6 +340,28 @@ def create_in_memory_sqlite_platform_engine() -> Engine:
                     IdentityType        TEXT NOT NULL DEFAULT 'anonymous',
                     ErrorCode           TEXT NULL,
                     ErrorSummary        TEXT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE searchai.SearchTestFeedback (
+                    TestFeedbackId  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    CategoryId      TEXT NOT NULL REFERENCES SearchCategories(CategoryId) ON DELETE CASCADE,
+                    QueryText       TEXT NOT NULL,
+                    NormalizedQuery TEXT NOT NULL,
+                    DocumentId      TEXT NOT NULL,
+                    IsRelevant      INTEGER NOT NULL,
+                    Note            TEXT NULL,
+                    ResultRank      INTEGER NULL,
+                    ResultScore     REAL NULL,
+                    ConfigVersion   INTEGER NOT NULL,
+                    IndexVersion    INTEGER NOT NULL,
+                    CreatedBy       TEXT NOT NULL,
+                    UpdatedAtUtc    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (CategoryId, NormalizedQuery, DocumentId, ConfigVersion, IndexVersion, CreatedBy)
                 )
                 """
             )

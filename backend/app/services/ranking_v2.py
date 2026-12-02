@@ -69,7 +69,7 @@ def build_corpus_statistics(
     searchable_fields = [
         field
         for field in config.fields
-        if field.searchable and _field_boost(field) > 0
+        if field.searchable
     ]
 
     for document in documents:

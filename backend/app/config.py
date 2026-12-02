@@ -89,7 +89,7 @@ def is_api_docs_enabled() -> bool:
 
 
 def get_port() -> int:
-    raw_port = os.getenv("PORT", "8004").strip()
+    raw_port = os.getenv("PORT", "8000").strip()
     try:
         port = int(raw_port)
         if not 1 <= port <= 65535:
@@ -272,6 +272,31 @@ def get_platform_sql_pool_recycle() -> int:
 def should_warmup_embedding_model_on_startup() -> bool:
     """Whether to warm up SentenceTransformer during FastAPI lifespan startup."""
     return _bool_env("SEARCH_PLATFORM_WARMUP_EMBEDDING_MODEL", True)
+
+
+# ---------------------------------------------------------------------------
+# Public Search Rate Limiting (In-Process Sliding Window)
+# ---------------------------------------------------------------------------
+
+
+def is_public_search_rate_limit_enabled() -> bool:
+    """Whether per-client rate limiting is enforced on POST /api/platform/search."""
+    return _bool_env("PUBLIC_SEARCH_RATE_LIMIT_ENABLED", True)
+
+
+def get_public_search_rate_limit_requests() -> int:
+    """Maximum public search requests allowed per client key per window."""
+    return _int_env("PUBLIC_SEARCH_RATE_LIMIT_REQUESTS", 60, minimum=1, maximum=100000)
+
+
+def get_public_search_rate_limit_window_seconds() -> int:
+    """Sliding window duration in seconds for public search rate limiting."""
+    return _int_env("PUBLIC_SEARCH_RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1, maximum=3600)
+
+
+def should_trust_proxy_rate_limit_headers() -> bool:
+    """Only trust X-Forwarded-For / X-Real-IP when explicitly enabled behind a trusted proxy."""
+    return _bool_env("PUBLIC_SEARCH_TRUST_PROXY_HEADERS", False)
 
 
 # ---------------------------------------------------------------------------

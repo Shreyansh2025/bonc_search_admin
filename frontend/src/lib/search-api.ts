@@ -205,6 +205,7 @@ export interface PlatformFieldConfig {
   semantic: boolean;
   aliases: string[];
   filterable?: boolean;
+  public_visible?: boolean;
   data_type?: "text" | "keyword" | "integer" | "number" | "boolean" | "date";
   query_filter_mode?: "none" | "preferred" | "required";
   query_match?: "any" | "all";
@@ -212,6 +213,12 @@ export interface PlatformFieldConfig {
 
 export interface PlatformSynonymGroup {
   terms: string[];
+}
+
+export interface PlatformTermBoostRule {
+  term: string;
+  boost: number;
+  field_key?: string | null;
 }
 
 export interface PlatformRulesConfig {
@@ -249,6 +256,8 @@ export interface PlatformCategoryConfig {
   fields: PlatformFieldConfig[];
   synonyms?: PlatformSynonymGroup[];
   rules: PlatformRulesConfig;
+  instructions?: string | null;
+  term_boosts?: PlatformTermBoostRule[];
   active: boolean;
   public_search_enabled: boolean;
 }
@@ -448,6 +457,7 @@ export interface PlatformCategoryRecord {
   document_count?: number;
   updated_at_utc?: string | null;
   updated_by?: string | null;
+  index_rebuild_required?: boolean;
 }
 
 export interface PlatformCategoryRollbackResponse extends PlatformCategoryRecord {
@@ -522,6 +532,13 @@ export interface PlatformSearchResult {
     rrf_score?: number;
     rank_fusion_score: number;
     constraint_boost: number;
+    term_boost?: number;
+    matched_term_boosts?: Array<{
+      term: string;
+      field_key?: string | null;
+      matched_fields: string[];
+      boost: number;
+    }>;
   };
   exact_identifier_match?: boolean;
   category: string;
@@ -601,6 +618,39 @@ export interface PlatformSearchResponse {
   page_size: number;
   config_version: number;
   index_version: number;
+  is_draft_preview?: boolean;
+  reused_live_index?: boolean;
+}
+
+export interface PlatformDraftPreviewRequest {
+  query: string;
+  draft_config: PlatformCategoryConfig;
+  page?: number;
+  page_size?: number;
+  filters?: PlatformSearchFilter[];
+}
+
+export async function runPlatformDraftPreviewSearch(
+  categoryId: string,
+  payload: PlatformDraftPreviewRequest,
+  options?: { signal?: AbortSignal },
+): Promise<PlatformSearchResponse> {
+  const response = await adminFetch(
+    `/api/admin/platform/categories/${encodeURIComponent(categoryId)}/preview-search`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: payload.query,
+        draft_config: payload.draft_config,
+        page: payload.page ?? 1,
+        page_size: payload.page_size ?? 10,
+        filters: payload.filters ?? [],
+      }),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  );
+  return readJson<PlatformSearchResponse>(response);
 }
 
 export async function runPlatformAdminSearch(input: {
@@ -732,6 +782,69 @@ export async function getPlatformFeedback(
     options?.signal ? { signal: options.signal } : {},
   );
   return readJson<PlatformFeedbackSummary>(response);
+}
+
+export interface PlatformTestFeedbackUpsertRequest {
+  query: string;
+  document_id: string;
+  is_relevant: boolean;
+  note?: string | null;
+  result_rank?: number | null;
+  result_score?: number | null;
+  config_version: number;
+  index_version: number;
+}
+
+export interface PlatformTestFeedbackItem {
+  test_feedback_id: number;
+  category_id: string;
+  query: string;
+  normalized_query?: string;
+  document_id: string;
+  is_relevant: boolean;
+  note?: string | null;
+  result_rank?: number | null;
+  result_score?: number | null;
+  config_version: number;
+  index_version: number;
+  created_by: string;
+  updated_at_utc?: string | null;
+}
+
+export interface PlatformTestFeedbackListResponse {
+  total_count: number;
+  relevant_count: number;
+  not_relevant_count: number;
+  items: PlatformTestFeedbackItem[];
+}
+
+export async function upsertPlatformTestFeedback(
+  categoryId: string,
+  payload: PlatformTestFeedbackUpsertRequest,
+  options?: { signal?: AbortSignal },
+): Promise<PlatformTestFeedbackItem> {
+  const response = await adminFetch(
+    `/api/admin/platform/categories/${encodeURIComponent(categoryId)}/test-feedback`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  );
+  return readJson<PlatformTestFeedbackItem>(response);
+}
+
+export async function getPlatformTestFeedback(
+  categoryId: string,
+  limit = 100,
+  options?: { signal?: AbortSignal },
+): Promise<PlatformTestFeedbackListResponse> {
+  const response = await adminFetch(
+    `/api/admin/platform/categories/${encodeURIComponent(categoryId)}/test-feedback?limit=${limit}`,
+    options?.signal ? { signal: options.signal } : {},
+  );
+  return readJson<PlatformTestFeedbackListResponse>(response);
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,6 +1130,8 @@ export interface KpiMetricsQueryParams {
   start_utc?: string;
   end_utc?: string;
   category?: string;
+  include_admin?: boolean;
+  surface?: "public" | "admin" | "all";
   top_endpoints_limit?: number;
   recent_failures_limit?: number;
 }
@@ -1082,6 +1197,8 @@ export interface KpiMetricsResponse {
     start_utc: string | null;
     end_utc: string | null;
     category: string | null;
+    surface?: string;
+    include_admin?: boolean;
   };
   search_kpis: SearchKpisMetrics;
   api_monitoring: ApiMonitoringMetrics;
@@ -1097,6 +1214,8 @@ export async function getKpiMetrics(params: KpiMetricsQueryParams = {}): Promise
     start_utc: params.start_utc,
     end_utc: params.end_utc,
     category: params.category,
+    include_admin: params.include_admin,
+    surface: params.surface,
     top_endpoints_limit: params.top_endpoints_limit,
     recent_failures_limit: params.recent_failures_limit,
   });

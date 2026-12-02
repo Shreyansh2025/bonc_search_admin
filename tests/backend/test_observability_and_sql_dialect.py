@@ -194,14 +194,27 @@ class TestObservabilityAndSqlDialect(unittest.TestCase):
             self.assertEqual(users["summary"]["unique_authenticated_users"], 1)
             self.assertEqual(users["items"][0]["user_id"], "admin:obs")
 
-            # Verify KPIs & API failure monitoring
+            # Verify KPIs & API failure monitoring:
+            # Default KPIs exclude surface="admin" test searches (public traffic only).
             kpis = client.get("/api/admin/platform/metrics/kpis", headers=self.headers).json()
-            self.assertEqual(kpis["search_kpis"]["total_search_attempts"], 2)
-            self.assertEqual(kpis["search_kpis"]["zero_result_rate_pct"], 50.0)
+            self.assertEqual(kpis["window"]["surface"], "public")
+            self.assertFalse(kpis["window"]["include_admin"])
+            self.assertEqual(kpis["search_kpis"]["total_search_attempts"], 1)
+            self.assertEqual(kpis["search_kpis"]["zero_result_rate_pct"], 0.0)
             self.assertEqual(kpis["relevance_feedback"]["total_rated_results"], 2)
             self.assertEqual(kpis["relevance_feedback"]["negative_feedback_percentage"], 50.0)
             self.assertGreater(kpis["api_monitoring"]["total_api_requests"], 0)
             self.assertEqual(kpis["api_monitoring"]["server_failure_requests_5xx"], 0)
+
+            # Opting into include_admin=true includes both public and admin test searches.
+            kpis_all = client.get(
+                "/api/admin/platform/metrics/kpis?include_admin=true",
+                headers=self.headers,
+            ).json()
+            self.assertEqual(kpis_all["window"]["surface"], "all")
+            self.assertTrue(kpis_all["window"]["include_admin"])
+            self.assertEqual(kpis_all["search_kpis"]["total_search_attempts"], 2)
+            self.assertEqual(kpis_all["search_kpis"]["zero_result_rate_pct"], 50.0)
 
             api_failures = client.get(
                 "/api/admin/platform/metrics/api-failures", headers=self.headers
@@ -283,13 +296,17 @@ class TestObservabilityAndSqlDialect(unittest.TestCase):
         self.assertIn("COUNT_BIG(*)", category_store._LIST_CATEGORIES_WITH_COUNTS_MSSQL.text)
         self.assertIn("SELECT TOP (:limit)", category_store._LIST_FEEDBACK_MSSQL.text)
         self.assertIn("MERGE searchai.SearchDocuments", category_store._UPSERT_DOCUMENT_MSSQL.text)
+        self.assertIn("MERGE searchai.SearchTestFeedback", category_store._UPSERT_TEST_FEEDBACK_MSSQL.text)
+        self.assertIn("SELECT TOP (:limit)", category_store._LIST_TEST_FEEDBACK_MSSQL.text)
+        self.assertIn("COUNT_BIG(*)", category_store._TEST_FEEDBACK_COUNTS_MSSQL.text)
 
-        # 3. Verify reference DDL script contains all 6 owned tables and zero legacy dbo/settings tables
+        # 3. Verify reference DDL script contains all 7 owned tables and zero legacy dbo/settings tables
         ddl_path = BACKEND_DIR / "sql" / "general_search_platform_schema.sql"
         ddl = ddl_path.read_text(encoding="utf-8")
         for table_name in platform_db.OWNED_PLATFORM_TABLES:
             self.assertIn(f"CREATE TABLE searchai.{table_name}", ddl)
         self.assertIn("RolledBackFromVersion", ddl)
+        self.assertIn("UQ_SearchTestFeedback_TesterResult", ddl)
         self.assertNotIn("CREATE TABLE searchai.SearchAISettings", ddl)
         self.assertNotIn("CREATE TABLE dbo.", ddl)
 

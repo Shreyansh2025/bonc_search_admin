@@ -21,6 +21,7 @@ import {
   getPlatformCategoryHistory,
   getPlatformFeedback,
   getPlatformSourceProfiles,
+  getPlatformTestFeedback,
   getRelevanceMetrics,
   getSearchLogs,
   getSearchLogsByUser,
@@ -28,9 +29,11 @@ import {
   logoutAdmin,
   rollbackPlatformCategory,
   runPlatformAdminSearch,
+  runPlatformDraftPreviewSearch,
   setForbiddenHandler,
   setUnauthorizedHandler,
   syncPlatformCategory,
+  upsertPlatformTestFeedback,
 } from "../../frontend/src/lib/search-api.ts";
 
 interface RecordedCall {
@@ -305,6 +308,254 @@ describe("Search Admin frontend API contracts, Generic Engine Testing, BONC Bear
 
     await getPlatformFeedback("people", 50);
     assert.equal(calls[10].url, `${ADMIN_API_BASE}/api/admin/platform/categories/people/feedback?limit=50`);
+  });
+
+  it("wires isolated tester feedback POST/GET endpoints with Bearer auth, credentials:omit, and AbortSignal", async () => {
+    setInMemoryBoncAccessToken("bonc-tester-jwt");
+    const calls = mockFetchSequence([
+      {
+        status: 200,
+        body: {
+          test_feedback_id: 7,
+          category_id: "people",
+          query: "python backend",
+          normalized_query: "python backend",
+          document_id: "doc-1",
+          is_relevant: true,
+          note: "Exact title and skill match",
+          result_rank: 1,
+          result_score: 91.4,
+          config_version: 2,
+          index_version: 3,
+          created_by: "admin:tester",
+          updated_at_utc: "2026-12-01T10:00:00.000Z",
+        },
+      },
+      {
+        status: 200,
+        body: {
+          total_count: 1,
+          relevant_count: 1,
+          not_relevant_count: 0,
+          items: [
+            {
+              test_feedback_id: 7,
+              category_id: "people",
+              query: "python backend",
+              normalized_query: "python backend",
+              document_id: "doc-1",
+              is_relevant: true,
+              note: "Exact title and skill match",
+              result_rank: 1,
+              result_score: 91.4,
+              config_version: 2,
+              index_version: 3,
+              created_by: "admin:tester",
+              updated_at_utc: "2026-12-01T10:00:00.000Z",
+            },
+          ],
+        },
+      },
+    ]);
+
+    const controller = new AbortController();
+    const saved = await upsertPlatformTestFeedback(
+      "people",
+      {
+        query: "python backend",
+        document_id: "doc-1",
+        is_relevant: true,
+        note: "Exact title and skill match",
+        result_rank: 1,
+        result_score: 91.4,
+        config_version: 2,
+        index_version: 3,
+      },
+      { signal: controller.signal },
+    );
+    assert.equal(saved.test_feedback_id, 7);
+    assert.equal(calls[0].url, `${ADMIN_API_BASE}/api/admin/platform/categories/people/test-feedback`);
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.credentials, "omit");
+    assert.equal(calls[0].init.signal, controller.signal);
+    assert.equal(
+      new Headers(calls[0].init.headers).get("Authorization"),
+      "Bearer bonc-tester-jwt",
+    );
+    assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
+      query: "python backend",
+      document_id: "doc-1",
+      is_relevant: true,
+      note: "Exact title and skill match",
+      result_rank: 1,
+      result_score: 91.4,
+      config_version: 2,
+      index_version: 3,
+    });
+
+    const listResp = await getPlatformTestFeedback("people", 50, {
+      signal: controller.signal,
+    });
+    assert.equal(listResp.total_count, 1);
+    assert.equal(listResp.relevant_count, 1);
+    assert.equal(
+      calls[1].url,
+      `${ADMIN_API_BASE}/api/admin/platform/categories/people/test-feedback?limit=50`,
+    );
+    assert.equal(calls[1].init.credentials, "omit");
+    assert.equal(calls[1].init.signal, controller.signal);
+  });
+
+  it("wires draft preview-search POST endpoint with Bearer auth, credentials:omit, and AbortSignal", async () => {
+    setInMemoryBoncAccessToken("bonc-draft-jwt");
+    const calls = mockFetchSequence([
+      {
+        status: 200,
+        body: {
+          query: "py backend",
+          category: "people",
+          query_understanding: {
+            normalised_query: "py backend",
+            query_type: "free_text",
+            field_hints: {},
+            matched_aliases: {},
+            matched_values: {},
+            matched_fields: {},
+            constraints: [],
+            lexical_query: "py backend",
+            expanded_lexical_query: "py backend python",
+            synonym_expansions: [{ matched_term: "py", alternatives: ["python"] }],
+            unmatched_tokens: [],
+            explanation: "Draft preview",
+          },
+          query_plan: {
+            query_type: "free_text",
+            matched_aliases: {},
+            matched_values: {},
+            constraints: [],
+            unmatched_tokens: [],
+            lexical_query: "py backend",
+            expanded_lexical_query: "py backend python",
+            synonym_expansions: [{ matched_term: "py", alternatives: ["python"] }],
+            semantic_query: "py backend",
+            filters_applied: false,
+            explanation: "Draft preview",
+          },
+          data: [],
+          total_count: 0,
+          page: 1,
+          page_size: 10,
+          config_version: 2,
+          index_version: 3,
+          is_draft_preview: true,
+          reused_live_index: true,
+        },
+      },
+    ]);
+
+    const controller = new AbortController();
+    const preview = await runPlatformDraftPreviewSearch(
+      "people",
+      {
+        query: "py backend",
+        draft_config: {
+          category_id: "people",
+          display_name: "People",
+          source: { type: "push" },
+          fields: [
+            {
+              key: "full_name",
+              source_column: "FullName",
+              label: "Full Name",
+              role: "title",
+              weight: 4,
+              searchable: true,
+              semantic: true,
+              aliases: ["name"],
+            },
+          ],
+          synonyms: [{ terms: ["py", "python"] }],
+          instructions: "Prefer FastAPI engineers",
+          term_boosts: [{ term: "fastapi", boost: 10, field_key: null }],
+          rules: {
+            lexical_enabled: true,
+            semantic_enabled: true,
+            semantic_min_score: 20,
+            semantic_high_confidence_score: 75,
+            semantic_candidate_limit: 50,
+            lexical_weight: 0.65,
+            semantic_weight: 0.35,
+          },
+          active: true,
+          public_search_enabled: false,
+        },
+        page: 1,
+        page_size: 10,
+        filters: [],
+      },
+      { signal: controller.signal },
+    );
+
+    assert.equal(preview.is_draft_preview, true);
+    assert.equal(preview.reused_live_index, true);
+    assert.equal(
+      calls[0].url,
+      `${ADMIN_API_BASE}/api/admin/platform/categories/people/preview-search`,
+    );
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.credentials, "omit");
+    assert.equal(calls[0].init.signal, controller.signal);
+    assert.equal(
+      new Headers(calls[0].init.headers).get("Authorization"),
+      "Bearer bonc-draft-jwt",
+    );
+    const sent = JSON.parse(String(calls[0].init.body));
+    assert.equal(sent.draft_config.instructions, "Prefer FastAPI engineers");
+    assert.equal(sent.draft_config.term_boosts[0].term, "fastapi");
+  });
+
+  it("supports include_admin and surface query params on getKpiMetrics and wires KPI toggle in SystemHealthPanel", async () => {
+    setInMemoryBoncAccessToken("bonc-kpi-jwt");
+    const calls = mockFetchSequence([
+      {
+        status: 200,
+        body: {
+          window: { start_utc: null, end_utc: null, category: "people", surface: "all", include_admin: true },
+          search_kpis: {},
+          api_monitoring: {},
+          relevance_feedback: {},
+        },
+      },
+      {
+        status: 200,
+        body: {
+          window: { start_utc: null, end_utc: null, category: null, surface: "admin", include_admin: true },
+          search_kpis: {},
+          api_monitoring: {},
+          relevance_feedback: {},
+        },
+      },
+    ]);
+
+    const res1 = await getKpiMetrics({ category: "people", include_admin: true });
+    assert.equal(
+      calls[0].url,
+      `${ADMIN_API_BASE}/api/admin/platform/metrics/kpis?category=people&include_admin=true`,
+    );
+    assert.equal(res1.window.include_admin, true);
+
+    await getKpiMetrics({ surface: "admin" });
+    assert.equal(
+      calls[1].url,
+      `${ADMIN_API_BASE}/api/admin/platform/metrics/kpis?surface=admin`,
+    );
+
+    const healthSrc = fs.readFileSync(
+      path.join(FRONTEND_SRC, "components", "system-health-panel.tsx"),
+      "utf8",
+    );
+    assert.equal(healthSrc.includes("Include Admin Test Searches in Search KPIs"), true);
+    assert.equal(healthSrc.includes("include_admin: filterState.includeAdmin || undefined"), true);
   });
 
   it("enforces boundaries: Generic Engine Testing kept; legacy login, CSRF, Catalog Thresholds, inline feedback writing, B2B playground & BrochureIQ removed", () => {
