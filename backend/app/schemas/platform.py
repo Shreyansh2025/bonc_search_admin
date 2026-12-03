@@ -36,6 +36,7 @@ class SearchFieldConfig(StrictModel):
     semantic: bool = True
     aliases: list[str] = Field(default_factory=list, max_length=20)
     filterable: bool = False
+    public_visible: bool = True
     data_type: Literal["text", "keyword", "integer", "number", "boolean", "date"] = "text"
     query_filter_mode: Literal["none", "preferred", "required"] = "none"
     query_match: Literal["any", "all"] = "all"
@@ -155,6 +156,12 @@ class CategoryRules(StrictModel):
     semantic_candidate_limit: int = Field(default=50, ge=1, le=200)
     lexical_weight: float = Field(default=0.65, ge=0.0, le=1.0)
     semantic_weight: float = Field(default=0.35, ge=0.0, le=1.0)
+    min_score_cutoff: float = Field(default=0.0, ge=0.0, le=100.0)
+    relative_score_floor: float = Field(default=0.0, ge=0.0, le=1.0)
+    min_query_term_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    require_core_field_match: bool = False
+    semantic_trigger_mode: Literal["always", "fallback"] = "always"
+    lexical_result_threshold: int = Field(default=20, ge=1, le=500)
 
     @model_validator(mode="after")
     def at_least_one_search_method(self) -> "CategoryRules":
@@ -189,6 +196,40 @@ class SearchSynonymGroup(StrictModel):
         return cleaned
 
 
+class SearchTermBoostRule(StrictModel):
+    """Deterministic per-term score boost or demotion rule scoped to one engine."""
+
+    term: str = Field(min_length=1, max_length=100)
+    boost: float = Field(ge=-20.0, le=20.0, allow_inf_nan=False)
+    field_key: str | None = Field(default=None, max_length=64)
+
+    @field_validator("term")
+    @classmethod
+    def validate_term(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(
+                "Term boost rule term must contain at least one non-whitespace character"
+            )
+        if not re.findall(r"[a-z0-9]+(?:[+#]+)?", cleaned.lower()):
+            raise ValueError(
+                "Term boost rule term must contain at least one letter or number"
+            )
+        return cleaned
+
+    @field_validator("field_key")
+    @classmethod
+    def validate_field_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if not IDENTIFIER_RE.fullmatch(cleaned):
+            raise ValueError("Term boost field_key must be a valid field key")
+        return cleaned
+
+
 class CategoryConfig(StrictModel):
     category_id: str = Field(min_length=2, max_length=64)
     display_name: str = Field(min_length=2, max_length=120)
@@ -197,6 +238,8 @@ class CategoryConfig(StrictModel):
     fields: list[SearchFieldConfig] = Field(min_length=1, max_length=30)
     synonyms: list[SearchSynonymGroup] = Field(default_factory=list, max_length=100)
     rules: CategoryRules = Field(default_factory=CategoryRules)
+    instructions: str | None = Field(default=None, max_length=2000)
+    term_boosts: list[SearchTermBoostRule] = Field(default_factory=list, max_length=50)
     active: bool = True
     # Categories are private by default unless an operator explicitly enables public search.
     public_search_enabled: bool = False
@@ -210,6 +253,14 @@ class CategoryConfig(StrictModel):
                 "Category ID must start with a letter and contain only letters, numbers, '-' or '_'"
             )
         return value
+
+    @field_validator("instructions")
+    @classmethod
+    def clean_instructions(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @model_validator(mode="after")
     def validate_unique_field_keys(self) -> "CategoryConfig":
@@ -236,6 +287,24 @@ class CategoryConfig(StrictModel):
                         "A synonym term can belong to only one group per category"
                     )
                 synonym_owners[normalised_term] = group_index
+
+        field_key_set = set(keys)
+        seen_boost_keys: set[tuple[str, str | None]] = set()
+        for boost_rule in self.term_boosts:
+            if boost_rule.field_key is not None and boost_rule.field_key not in field_key_set:
+                raise ValueError(
+                    f"Term boost rule references unknown field_key '{boost_rule.field_key}'"
+                )
+            normalised_term = " ".join(
+                re.findall(r"[a-z0-9]+(?:[+#]+)?", boost_rule.term.lower())
+            )
+            dedup_key = (normalised_term, boost_rule.field_key)
+            if dedup_key in seen_boost_keys:
+                raise ValueError(
+                    f"Duplicate term boost rule for term '{boost_rule.term}'"
+                    + (f" on field '{boost_rule.field_key}'" if boost_rule.field_key else "")
+                )
+            seen_boost_keys.add(dedup_key)
         return self
 
 
@@ -337,3 +406,85 @@ class PlatformSearchRequest(StrictModel):
         if not value:
             raise ValueError("Search query must contain at least one non-whitespace character")
         return value
+
+
+class PlatformDraftPreviewRequest(StrictModel):
+    """Dry-run search payload against an unsaved draft configuration."""
+
+    query: str = Field(min_length=1, max_length=500)
+    draft_config: CategoryConfig
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=10, ge=1, le=100)
+    filters: list[SearchQueryFilter] = Field(default_factory=list, max_length=20)
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Search query must contain at least one non-whitespace character")
+        return value
+
+
+class TestFeedbackUpsertRequest(StrictModel):
+    """Admin/tester relevance judgment and optional note for one engine test result."""
+
+    query: str = Field(min_length=1, max_length=500)
+    document_id: str = Field(min_length=1, max_length=200)
+    is_relevant: bool
+    note: str | None = Field(default=None, max_length=1000)
+    result_rank: int | None = Field(default=None, ge=1, le=1000)
+    result_score: float | None = Field(default=None, allow_inf_nan=False)
+    config_version: int = Field(ge=1)
+    index_version: int = Field(ge=1)
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Search query must contain at least one non-whitespace character")
+        return cleaned
+
+    @field_validator("document_id")
+    @classmethod
+    def validate_document_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("document_id must contain at least one non-whitespace character")
+        return cleaned
+
+    @field_validator("note")
+    @classmethod
+    def clean_note(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class TestFeedbackItem(StrictModel):
+    """Persisted admin/tester relevance rating and note for one engine test result."""
+
+    test_feedback_id: int
+    category_id: str
+    query: str
+    normalized_query: str
+    document_id: str
+    is_relevant: bool
+    note: str | None = None
+    result_rank: int | None = None
+    result_score: float | None = None
+    config_version: int
+    index_version: int
+    created_by: str
+    updated_at_utc: str
+
+
+class TestFeedbackListResponse(StrictModel):
+    """Summary counts and recent tester relevance ratings for one search category."""
+
+    total_count: int = Field(ge=0)
+    relevant_count: int = Field(ge=0)
+    not_relevant_count: int = Field(ge=0)
+    items: list[TestFeedbackItem]

@@ -131,19 +131,25 @@ def build_inverted_index(
 
 
 def candidate_indices(
-    term: str, inverted_index: dict[str, set[int]], total: int
+    term: str,
+    inverted_index: dict[str, set[int]],
+    total: int,
+    *,
+    fallback_to_all: bool = True,
 ) -> set[int]:
-    """Return a safe candidate superset; fall back when token narrowing is unsafe."""
+    """Return a safe candidate superset; optionally fall back when no token matches."""
     if not inverted_index or total <= 0:
-        return set(range(total))
+        return set(range(total)) if fallback_to_all else set()
     query_tokens = platform_tokens(term)
     if not query_tokens:
-        return set(range(total))
+        return set(range(total)) if fallback_to_all else set()
     candidates: set[int] = set()
     for token in query_tokens:
         for variant in _token_forms(token):
             candidates.update(inverted_index.get(variant, set()))
-    return candidates if candidates else set(range(total))
+    if candidates:
+        return candidates
+    return set(range(total)) if fallback_to_all else set()
 
 
 def _is_compound_of_vocabulary(word: str, vocabulary: Counter) -> bool:

@@ -9,13 +9,14 @@
       database.
     - DO NOT run this script blindly against production without DBA review,
       explicit environment verification, and change-management approval.
-    - This schema owns ONLY the six ``searchai.*`` tables listed below:
+    - This schema owns ONLY the seven ``searchai.*`` tables listed below:
         1. searchai.SearchCategories
         2. searchai.SearchCategoryHistory  (including RolledBackFromVersion)
         3. searchai.SearchDocuments
         4. searchai.SearchFeedback         (including ranking snapshot columns)
         5. searchai.SearchLogs
         6. searchai.ApiRequestLogs
+        7. searchai.SearchTestFeedback     (admin/tester engine-testing ratings & notes)
     - Intentionally EXCLUDED:
         - Legacy Product & Company Search tables (dbo.Company, dbo.Products,
           dbo.ProductsAndServices, dbo.B2BCompanies, dbo.B2BProducts)
@@ -258,6 +259,37 @@ BEGIN TRY
             WHERE IsServerFailure = 1;
         CREATE INDEX IX_ApiRequestLogs_RequestId
             ON searchai.ApiRequestLogs(RequestId);
+    END;
+
+    -- 7. Admin/Tester Engine-Testing Relevance Ratings & Notes (isolated from KPIs)
+    IF OBJECT_ID(N'searchai.SearchTestFeedback', N'U') IS NULL
+    BEGIN
+        CREATE TABLE searchai.SearchTestFeedback (
+            TestFeedbackId  INT IDENTITY(1,1) NOT NULL,
+            CategoryId      NVARCHAR(64)      NOT NULL,
+            QueryText       NVARCHAR(500)     NOT NULL,
+            NormalizedQuery NVARCHAR(500)     NOT NULL,
+            DocumentId      NVARCHAR(200)     NOT NULL,
+            IsRelevant      BIT               NOT NULL,
+            Note            NVARCHAR(1000)    NULL,
+            ResultRank      INT               NULL,
+            ResultScore     FLOAT(53)         NULL,
+            ConfigVersion   INT               NOT NULL,
+            IndexVersion    INT               NOT NULL,
+            CreatedBy       NVARCHAR(255)     NOT NULL,
+            UpdatedAtUtc    DATETIME2(3)      NOT NULL CONSTRAINT DF_SearchTestFeedback_UpdatedAtUtc DEFAULT SYSUTCDATETIME(),
+            CONSTRAINT PK_SearchTestFeedback PRIMARY KEY (TestFeedbackId),
+            CONSTRAINT FK_SearchTestFeedback_Category FOREIGN KEY (CategoryId)
+                REFERENCES searchai.SearchCategories(CategoryId) ON DELETE CASCADE,
+            CONSTRAINT UQ_SearchTestFeedback_TesterResult UNIQUE (
+                CategoryId, NormalizedQuery, DocumentId, ConfigVersion, IndexVersion, CreatedBy
+            ),
+            CONSTRAINT CK_SearchTestFeedback_ResultRank CHECK (ResultRank IS NULL OR ResultRank BETWEEN 1 AND 1000),
+            CONSTRAINT CK_SearchTestFeedback_ConfigVersion CHECK (ConfigVersion >= 1),
+            CONSTRAINT CK_SearchTestFeedback_IndexVersion CHECK (IndexVersion >= 1)
+        );
+        CREATE INDEX IX_SearchTestFeedback_Category_Updated
+            ON searchai.SearchTestFeedback(CategoryId, UpdatedAtUtc DESC, TestFeedbackId DESC);
     END;
 
     COMMIT TRANSACTION;

@@ -4,19 +4,32 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  computeCategoryConfigDiff,
+  extractFullDraftFromConfig,
+  validateTermBoostRules,
+} from "../../frontend/src/lib/config-diff.ts";
+import {
+  EngineKeyedRequestCoordinator,
   EngineRequestCoordinator,
+  buildTestFeedbackKey,
   createInitialTestingContext,
+  findSavedTestFeedbackForResult,
   isAbortError,
   isSearchResultForActiveEngine,
+  isTestFeedbackForActiveEngine,
+  normalizeTestFeedbackQuery,
   resolveCategoryAfterRefresh,
   resolveSelectedEngineRecord,
   transitionTestingEngine,
+  upsertTestFeedbackInList,
 } from "../../frontend/src/lib/engine-testing-state.ts";
 import {
   clearClientSessionState,
   runPlatformAdminSearch,
+  upsertPlatformTestFeedback,
   type PlatformCategoryRecord,
   type PlatformSearchResponse,
+  type PlatformTestFeedbackItem,
 } from "../../frontend/src/lib/search-api.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -712,5 +725,338 @@ describe("Search Admin Engine Testing dropdown switching & async race protection
 
     // Ensure Engines -> Test Engine flow is preserved
     assert.equal(panelSrc.includes('onSelectMode?.("testing", cfg.category_id)'), true);
+
+    // Ensure tester feedback isolation and wiring are present
+    assert.equal(panelSrc.includes("EngineKeyedRequestCoordinator"), true);
+    assert.equal(panelSrc.includes("upsertPlatformTestFeedback"), true);
+    assert.equal(panelSrc.includes("getPlatformTestFeedback"), true);
+    assert.equal(panelSrc.includes("isTestFeedbackForActiveEngine"), true);
+    const resultsSrc = fs.readFileSync(
+      path.join(FRONTEND_SRC, "components", "platform-search-results.tsx"),
+      "utf8",
+    );
+    assert.equal(resultsSrc.includes("findSavedTestFeedbackForResult"), true);
+    assert.equal(resultsSrc.includes("buildTestFeedbackKey"), true);
+  });
+
+  it("clears tester feedback drafts, submitting flags, statuses, and errors when switching engines and rejects cross-engine test-feedback races", async () => {
+    const key1 = buildTestFeedbackKey({
+      query: "  Python   Backend ",
+      documentId: "general_test-doc-1",
+      configVersion: 2,
+      indexVersion: 4,
+    });
+    assert.equal(normalizeTestFeedbackQuery("  Python   Backend "), "python backend");
+    assert.equal(key1, "python backend|general_test-doc-1|cfg:2|idx:4");
+
+    // 1. Seed dirty draft ratings, notes, submitting states, and errors on general_test
+    let ctx = createInitialTestingContext("general_test");
+    ctx = {
+      ...ctx,
+      testFeedbackDrafts: {
+        [key1]: { isRelevant: false, note: "Wrong seniority match" },
+      },
+      testFeedbackSubmitting: { [key1]: true },
+      testFeedbackStatus: { [key1]: "error" },
+      testFeedbackErrors: { [key1]: "Network timeout" },
+    };
+
+    // 2. Switching to people must completely wipe all tester feedback state
+    ctx = transitionTestingEngine(ctx, "people");
+    assert.equal(ctx.selectedCategory, "people");
+    assert.deepEqual(ctx.testFeedbackDrafts, {});
+    assert.deepEqual(ctx.testFeedbackSubmitting, {});
+    assert.deepEqual(ctx.testFeedbackStatus, {});
+    assert.deepEqual(ctx.testFeedbackErrors, {});
+
+    // 3. Pre-population lookup matches normalized query/doc/versions strictly within the active engine
+    const savedGeneral: PlatformTestFeedbackItem = {
+      test_feedback_id: 101,
+      category_id: "general_test",
+      query: "Python   Backend",
+      normalized_query: "python backend",
+      document_id: "doc-1",
+      is_relevant: true,
+      note: "Exact match",
+      result_rank: 1,
+      result_score: 94.0,
+      config_version: 2,
+      index_version: 4,
+      created_by: "admin:tester",
+      updated_at_utc: "2026-12-01T10:00:00.000Z",
+    };
+    assert.equal(isTestFeedbackForActiveEngine(savedGeneral, "general_test"), true);
+    assert.equal(isTestFeedbackForActiveEngine(savedGeneral, "people"), false);
+    assert.equal(
+      findSavedTestFeedbackForResult([savedGeneral], {
+        categoryId: "general_test",
+        query: "  python backend  ",
+        documentId: "doc-1",
+        configVersion: 2,
+        indexVersion: 4,
+      })?.test_feedback_id,
+      101,
+    );
+    assert.equal(
+      findSavedTestFeedbackForResult([savedGeneral], {
+        categoryId: "people",
+        query: "python backend",
+        documentId: "doc-1",
+        configVersion: 2,
+        indexVersion: 4,
+      }),
+      null,
+    );
+
+    // 4. upsertTestFeedbackInList inserts new rows and flips verdict counts in place on upsert
+    let list = upsertTestFeedbackInList(null, savedGeneral);
+    assert.equal(list.total_count, 1);
+    assert.equal(list.relevant_count, 1);
+    assert.equal(list.not_relevant_count, 0);
+
+    const flippedGeneral: PlatformTestFeedbackItem = {
+      ...savedGeneral,
+      is_relevant: false,
+      note: "Actually missing key skill",
+    };
+    list = upsertTestFeedbackInList(list, flippedGeneral);
+    assert.equal(list.total_count, 1);
+    assert.equal(list.relevant_count, 0);
+    assert.equal(list.not_relevant_count, 1);
+    assert.equal(list.items[0].note, "Actually missing key skill");
+
+    // 5. EngineKeyedRequestCoordinator allows concurrent per-result saves on one engine,
+    //    aborts superseded saves on the same key, and blocks cross-engine late completions
+    const saveCoord = new EngineKeyedRequestCoordinator("general_test");
+    const deferredByUrlAndDoc = new Map<string, Deferred<Response>>();
+    const signalsByUrlAndDoc = new Map<string, AbortSignal | undefined>();
+
+    globalThis.fetch = ((input: RequestInfo | URL, init: RequestInit = {}) => {
+      const body = JSON.parse(String(init.body || "{}")) as { document_id: string };
+      const mapKey = `${String(input)}::${body.document_id}`;
+      signalsByUrlAndDoc.set(mapKey, init.signal ?? undefined);
+      const deferred = createDeferred<Response>();
+      deferredByUrlAndDoc.set(mapKey, deferred);
+      return deferred.promise;
+    }) as typeof fetch;
+
+    const savedResults: PlatformTestFeedbackItem[] = [];
+    const errors: string[] = [];
+
+    const submitSave = async (category: string, docId: string, isRelevant: boolean) => {
+      const k = buildTestFeedbackKey({
+        query: "python",
+        documentId: docId,
+        configVersion: 2,
+        indexVersion: 4,
+      });
+      const token = saveCoord.begin(category, k);
+      try {
+        const res = await upsertPlatformTestFeedback(
+          category,
+          {
+            query: "python",
+            document_id: docId,
+            is_relevant: isRelevant,
+            note: "note",
+            result_rank: 1,
+            result_score: 80,
+            config_version: 2,
+            index_version: 4,
+          },
+          { signal: token.signal },
+        );
+        if (!saveCoord.isCurrent(token) || !isTestFeedbackForActiveEngine(res, category)) {
+          return;
+        }
+        savedResults.push(res);
+      } catch (err) {
+        if (!saveCoord.isCurrent(token) || isAbortError(err)) {
+          return;
+        }
+        errors.push(err instanceof Error ? err.message : "save failed");
+      } finally {
+        saveCoord.finish(token);
+      }
+    };
+
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    // Two distinct docs on general_test can save concurrently without cancelling each other
+    const pDoc1 = submitSave("general_test", "doc-1", true);
+    const pDoc2 = submitSave("general_test", "doc-2", false);
+    await flush();
+    const doc1Key = "/admin-api/api/admin/platform/categories/general_test/test-feedback::doc-1";
+    const doc2Key = "/admin-api/api/admin/platform/categories/general_test/test-feedback::doc-2";
+    assert.equal(signalsByUrlAndDoc.get(doc1Key)?.aborted, false);
+    assert.equal(signalsByUrlAndDoc.get(doc2Key)?.aborted, false);
+
+    // Switch engine to people while both general_test saves are in-flight -> BOTH abort
+    saveCoord.setActiveCategory("people");
+    assert.equal(signalsByUrlAndDoc.get(doc1Key)?.aborted, true);
+    assert.equal(signalsByUrlAndDoc.get(doc2Key)?.aborted, true);
+
+    // Even if doc-1 resolves late and doc-2 rejects late, neither leaks into people!
+    deferredByUrlAndDoc.get(doc1Key)!.resolve(
+      new Response(JSON.stringify(savedGeneral), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    deferredByUrlAndDoc.get(doc2Key)!.reject(new Error("Stale 500 on general_test"));
+    await Promise.all([pDoc1, pDoc2]);
+
+    assert.equal(savedResults.length, 0);
+    assert.equal(errors.length, 0);
+  });
+
+  it("supports full-config Load into Draft, accurate version diff calculation, term boost validation, and resets draft preview mode on engine switch", () => {
+    const categories = makeCategories();
+    const peopleBase = categories[1].config;
+
+    // 1. Draft preview mode resets cleanly to "live" when switching engines
+    let ctx = createInitialTestingContext("people");
+    ctx = { ...ctx, searchMode: "draft" };
+    ctx = transitionTestingEngine(ctx, "articles");
+    assert.equal(ctx.searchMode, "live");
+
+    // 2. Full-config extraction ("Load into Draft") preserves ALL sections
+    const historicalConfig = {
+      ...peopleBase,
+      display_name: "People Archive v1",
+      description: "Historical description",
+      active: false,
+      public_search_enabled: true,
+      synonyms: [{ terms: ["bengaluru", "bangalore"] }],
+      instructions: "Boost senior backend engineers.",
+      term_boosts: [
+        { term: "fastapi", boost: 12, field_key: null },
+        { term: "intern", boost: -10, field_key: "full_name" },
+      ],
+      rules: {
+        ...peopleBase.rules,
+        lexical_weight: 0.8,
+        semantic_weight: 0.2,
+      },
+    };
+    const draft = extractFullDraftFromConfig(historicalConfig);
+    assert.equal(draft.displayName, "People Archive v1");
+    assert.equal(draft.description, "Historical description");
+    assert.equal(draft.active, false);
+    assert.equal(draft.publicSearchEnabled, true);
+    assert.equal(draft.sourceType, "sqlserver");
+    assert.equal(draft.table, "vw_Search_People_v2");
+    assert.equal(draft.synonymText, "bengaluru, bangalore");
+    assert.equal(draft.instructions, "Boost senior backend engineers.");
+    assert.equal(draft.termBoosts.length, 2);
+    assert.equal(draft.rules.lexical_weight, 0.8);
+
+    // 3. Version diff classifies query-time-only changes accurately (requiresIndexRebuild = false)
+    const qtDiff = computeCategoryConfigDiff(peopleBase, historicalConfig);
+    assert.equal(qtDiff.hasChanges, true);
+    assert.equal(qtDiff.requiresIndexRebuild, false);
+    const sections = new Set(qtDiff.changes.map((c) => c.section));
+    assert.equal(sections.has("metadata"), true);
+    assert.equal(sections.has("status"), true);
+    assert.equal(sections.has("synonyms"), true);
+    assert.equal(sections.has("instructions"), true);
+    assert.equal(sections.has("term_boosts"), true);
+    assert.equal(sections.has("rules"), true);
+
+    // 4. Structural field/source changes flag requiresIndexRebuild = true
+    const structuralConfig = {
+      ...peopleBase,
+      fields: peopleBase.fields.map((f) =>
+        f.key === "location" ? { ...f, semantic: true } : f,
+      ),
+    };
+    const structDiff = computeCategoryConfigDiff(peopleBase, structuralConfig);
+    assert.equal(structDiff.hasChanges, true);
+    assert.equal(structDiff.requiresIndexRebuild, true);
+
+    // 5. Term boost client validation catches unknown field_key, duplicates, and out-of-range boost
+    const validation = validateTermBoostRules(
+      [
+        { term: "fastapi", boost: 10, field_key: "full_name" },
+        { term: "FastAPI", boost: 12, field_key: "full_name" },
+        { term: "bad", boost: 5, field_key: "missing_field" },
+        { term: "huge", boost: 30, field_key: null },
+      ],
+      peopleBase.fields,
+    );
+    assert.equal(validation.validRules.length, 1);
+    assert.equal(validation.errors.length, 3);
+
+    // 6. PlatformPanel wires full Load into Draft, Version Diff, Draft Preview Search, and public_visible
+    const panelSrc = fs.readFileSync(
+      path.join(FRONTEND_SRC, "components", "platform-panel.tsx"),
+      "utf8",
+    );
+    assert.equal(panelSrc.includes("applyConfigToEditorDraft(item.config)"), true);
+    assert.equal(panelSrc.includes("computeCategoryConfigDiff"), true);
+    assert.equal(panelSrc.includes("runPlatformDraftPreviewSearch"), true);
+    assert.equal(panelSrc.includes("Publicly Visible (public_visible)"), true);
+
+    // 7. public_visible defaults to true in draft extraction and classifies changes as query-time only
+    assert.equal(draft.fields.every((f) => f.public_visible === true), true);
+    const hiddenPublicConfig = {
+      ...peopleBase,
+      fields: peopleBase.fields.map((f) =>
+        f.key === "location" ? { ...f, public_visible: false } : f,
+      ),
+    };
+    const publicVisDiff = computeCategoryConfigDiff(peopleBase, hiddenPublicConfig);
+    assert.equal(publicVisDiff.hasChanges, true);
+    assert.equal(publicVisDiff.requiresIndexRebuild, false);
+    assert.equal(
+      publicVisDiff.changes.some((c) => c.label === 'Field "location".public_visible'),
+      true,
+    );
+
+    // 8. P1 CategoryRules fields are preserved in draft extraction, version diff, and PlatformPanel
+    const p1Config = {
+      ...peopleBase,
+      rules: {
+        ...peopleBase.rules,
+        min_score_cutoff: 35,
+        relative_score_floor: 0.4,
+        min_query_term_coverage: 0.5,
+        require_core_field_match: true,
+        semantic_trigger_mode: "fallback" as const,
+        lexical_result_threshold: 15,
+      },
+    };
+    const p1Draft = extractFullDraftFromConfig(p1Config);
+    assert.equal(p1Draft.rules.min_score_cutoff, 35);
+    assert.equal(p1Draft.rules.relative_score_floor, 0.4);
+    assert.equal(p1Draft.rules.min_query_term_coverage, 0.5);
+    assert.equal(p1Draft.rules.require_core_field_match, true);
+    assert.equal(p1Draft.rules.semantic_trigger_mode, "fallback");
+    assert.equal(p1Draft.rules.lexical_result_threshold, 15);
+    const p1Diff = computeCategoryConfigDiff(peopleBase, p1Config);
+    assert.equal(p1Diff.hasChanges, true);
+    assert.equal(p1Diff.requiresIndexRebuild, false);
+    for (const ruleKey of [
+      "min_score_cutoff",
+      "relative_score_floor",
+      "min_query_term_coverage",
+      "require_core_field_match",
+      "semantic_trigger_mode",
+      "lexical_result_threshold",
+    ]) {
+      assert.equal(
+        p1Diff.changes.some((c) => c.label === `Rule "${ruleKey}"`),
+        true,
+        `expected diff to track ${ruleKey}`,
+      );
+      assert.equal(
+        panelSrc.includes(ruleKey),
+        true,
+        `expected platform-panel.tsx to wire ${ruleKey}`,
+      );
+    }
   });
 });

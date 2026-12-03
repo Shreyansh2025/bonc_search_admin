@@ -6,7 +6,7 @@ Independent, self-contained application owning the **General Search Platform** e
 
 | Layer | Location | Default Port | Ownership |
 |---|---|---|---|
-| **Backend (FastAPI)** | `backend/` | `127.0.0.1:8004` | General Search Engine (hybrid BM25F + FAISS + `all-MiniLM-L6-v2` + query understanding + synonyms + typed filters), SQL source discovery/sync, push ingestion, versioned category config & atomic rollback, search logs/KPIs/evaluation metrics, mandatory BONC JWT (`getUserDetail`) authentication, and disabled-by-default read-only `ProductionSearchClient`. |
+| **Backend (FastAPI)** | `backend/` | `127.0.0.1:8000` | General Search Engine (hybrid BM25F + FAISS + `all-MiniLM-L6-v2` + query understanding + synonyms + typed filters), SQL source discovery/sync, push ingestion, versioned category config & atomic rollback, search logs/KPIs/evaluation metrics, mandatory BONC JWT (`getUserDetail`) authentication, and disabled-by-default read-only `ProductionSearchClient`. |
 | **Frontend (React + Vite)** | `frontend/` | `127.0.0.1:5175` | BONC in-memory Bearer AuthToken gate, System Health & Analytics, Search Logs & Per-User Activity, Data Sources & Configuration, Generic Search Engine Testing, and Read-Only Feedback Log. |
 | **Platform SQL Database** | `backend/app/db/platform_db.py` | Configured via `SEARCH_PLATFORM_SQL_ODBC_CONNECT_<ENV>` | Exclusively owns the six `searchai.*` tables (`SearchCategories`, `SearchCategoryHistory`, `SearchDocuments`, `SearchFeedback`, `SearchLogs`, `ApiRequestLogs`). |
 | **Admin Authentication** | `backend/app/services/bonc_auth_adapter.py`, `bonc_auth.py`, `admin_auth.py` | External BONC `.NET` (`BONC_AUTH_VERIFY_URL`) | Single mandatory BONC JWT authentication via BONC's `GET /api/userService/getUserDetail`. Zero local user accounts, cookies, CSRF tokens, or auth bypasses. |
@@ -51,7 +51,7 @@ cd frontend
 npm ci
 ```
 
-Optionally copy `frontend/.env.example` to `frontend/.env.local` if you need custom ports or proxy targets (defaults: dev port `5175`, preview port `4175`, proxy `/admin-api` -> `http://127.0.0.1:8004`).
+Optionally copy `frontend/.env.example` to `frontend/.env.local` if you need custom ports or proxy targets (defaults: dev port `5175`, preview port `4175`, proxy `/admin-api` -> `http://127.0.0.1:8000`).
 
 ## Environment Configuration
 
@@ -66,7 +66,7 @@ See [.env.example](.env.example) for the complete reference, plus environment-sp
 | Variable | Default | Purpose |
 |---|---|---|
 | `APP_ENV` | `local` | Environment name (`local`, `staging`, `production`). `local` enables Swagger `/docs` and local dev CORS origins; `staging`/`production` disable Swagger by default and require explicit `ALLOWED_ORIGINS`. BONC JWT auth is mandatory in all environments. |
-| `PORT` | `8004` | Backend HTTP port (loopback `127.0.0.1`). |
+| `PORT` | `8000` | Backend HTTP port (loopback `127.0.0.1`). |
 | `ALLOWED_ORIGINS` | Local ports `5175`/`4175` in `local`; empty elsewhere | Comma-separated browser CORS origins (never `*`). |
 | `BONC_AUTH_VERIFY_URL` | *(unset -> 503 fail-closed)* | HTTPS URL (or `localhost` in dev/tests) for BONC's `.NET` `getUserDetail` endpoint (e.g. `https://api.boncnetwork.com/api/userService/getUserDetail`). |
 | `BONC_AUTH_ADMIN_ROLES` | `Admin,SuperAdmin` | Comma-separated BONC role names authorized for Search Admin (matched case-insensitively). |
@@ -82,15 +82,15 @@ See [.env.example](.env.example) for the complete reference, plus environment-sp
 
 ### Local Development
 
-**Start Backend (port `8004`):**
+**Start Backend (port `8000`):**
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8004
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 For fast startup without eager embedding model download/warmup:
 ```powershell
 $env:SEARCH_PLATFORM_WARMUP_EMBEDDING_MODEL="false"
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8004
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 **Start Frontend (port `5175`):**

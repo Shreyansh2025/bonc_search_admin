@@ -169,18 +169,21 @@ export default function SystemHealthPanel({
   const [customEnd, setCustomEnd] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("");
   const [endpointFilter, setEndpointFilter] = useState("");
+  const [includeAdminKpis, setIncludeAdminKpis] = useState(false);
   const [appliedFilter, setAppliedFilter] = useState<{
     preset: TimeRangePreset;
     customStart: string;
     customEnd: string;
     category: string;
     endpoint: string;
+    includeAdmin: boolean;
   }>({
     preset: "7d",
     customStart: "",
     customEnd: "",
     category: "",
     endpoint: "",
+    includeAdmin: false,
   });
 
   // 3. Analytics API states (independently tracked so partial availability renders cleanly)
@@ -224,6 +227,7 @@ export default function SystemHealthPanel({
       customEnd: string;
       category: string;
       endpoint: string;
+      includeAdmin: boolean;
     }) => {
       const { startUtc, endUtc } = resolveWindowBounds(
         filterState.preset,
@@ -245,6 +249,7 @@ export default function SystemHealthPanel({
           start_utc: startUtc,
           end_utc: endUtc,
           category: categoryParam,
+          include_admin: filterState.includeAdmin || undefined,
           top_endpoints_limit: 10,
           recent_failures_limit: 20,
         }),
@@ -322,6 +327,7 @@ export default function SystemHealthPanel({
       customEnd,
       category: selectedCategory,
       endpoint: endpointFilter,
+      includeAdmin: includeAdminKpis,
     });
   };
 
@@ -331,12 +337,14 @@ export default function SystemHealthPanel({
     setCustomEnd("");
     setSelectedCategory("");
     setEndpointFilter("");
+    setIncludeAdminKpis(false);
     setAppliedFilter({
       preset: "7d",
       customStart: "",
       customEnd: "",
       category: "",
       endpoint: "",
+      includeAdmin: false,
     });
   };
 
@@ -981,10 +989,25 @@ export default function SystemHealthPanel({
               </button>
             </div>
           </div>
+          <div className="logs-toggle-row">
+            <label className="platform-checkbox">
+              <input
+                type="checkbox"
+                checked={includeAdminKpis}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setIncludeAdminKpis(next);
+                  setAppliedFilter((prev) => ({ ...prev, includeAdmin: next }));
+                }}
+              />
+              Include Admin Test Searches in Search KPIs
+            </label>
+          </div>
           <small className="settings-footnote">
-            Category filter applies to <code>/metrics/kpis</code> (search KPIs) and{" "}
-            <code>/metrics/relevance</code>. Endpoint filter applies to{" "}
-            <code>/metrics/api-failures</code>.
+            Search KPIs measure public traffic (<code>surface=&quot;public&quot;</code>) by
+            default so admin testing does not skew production metrics. Category filter applies to{" "}
+            <code>/metrics/kpis</code> and <code>/metrics/relevance</code>; Endpoint filter applies
+            to <code>/metrics/api-failures</code>.
           </small>
         </div>
 
@@ -995,7 +1018,20 @@ export default function SystemHealthPanel({
               <span className="section-kicker">SEARCH KPIS</span>
               <h2>Search Volume, Identity &amp; Zero-Result Metrics</h2>
             </div>
-            <span className="method-badge">GET · /api/admin/platform/metrics/kpis</span>
+            <div className="inline-pills">
+              <span
+                className={
+                  (kpiData?.window.include_admin ?? appliedFilter.includeAdmin)
+                    ? "badge badge-warn"
+                    : "badge badge-info"
+                }
+              >
+                {(kpiData?.window.include_admin ?? appliedFilter.includeAdmin)
+                  ? "Scope: Public + Admin Test Searches"
+                  : "Scope: Public Traffic Only"}
+              </span>
+              <span className="method-badge">GET · /api/admin/platform/metrics/kpis</span>
+            </div>
           </div>
 
           {kpiError && (

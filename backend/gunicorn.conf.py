@@ -10,7 +10,7 @@ import os
 worker_class = "uvicorn.workers.UvicornWorker"
 workers = int(os.getenv("WEB_CONCURRENCY", "1"))
 
-_raw_port = os.getenv("PORT", "8004")
+_raw_port = os.getenv("PORT", "8000")
 try:
     _port = int(_raw_port)
     if not 1 <= _port <= 65535:

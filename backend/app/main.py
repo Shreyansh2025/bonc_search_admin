@@ -1,7 +1,7 @@
 """Independent General Search Platform & Search Admin FastAPI entrypoint.
 
 Start independently from ``backend/``:
-    uvicorn app.main:app --host 127.0.0.1 --port 8004
+    uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 Zero runtime dependency on the legacy split Search AI microservice (port 8002),
 original Product & Company Search internals, or BrochureIQ.

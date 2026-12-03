@@ -2,10 +2,22 @@ import type {
   PlatformCategoryRecord,
   PlatformSearchFilter,
   PlatformSearchResponse,
+  PlatformTestFeedbackItem,
+  PlatformTestFeedbackListResponse,
 } from "./search-api.ts";
+
+export interface ResultTestFeedbackDraft {
+  isRelevant: boolean | null;
+  note: string;
+}
+
+export type ResultTestFeedbackStatus = "idle" | "saving" | "saved" | "error";
+
+export type TestingSearchMode = "live" | "draft";
 
 export interface EngineTestingContextState {
   selectedCategory: string;
+  searchMode: TestingSearchMode;
   searchFilters: PlatformSearchFilter[];
   searchResult: PlatformSearchResponse | null;
   searchDurationMs: number | null;
@@ -13,6 +25,10 @@ export interface EngineTestingContextState {
   testPage: number;
   showQueryPlanJson: boolean;
   expandedDocRawIds: Record<string, boolean>;
+  testFeedbackDrafts: Record<string, ResultTestFeedbackDraft>;
+  testFeedbackSubmitting: Record<string, boolean>;
+  testFeedbackStatus: Record<string, ResultTestFeedbackStatus>;
+  testFeedbackErrors: Record<string, string>;
 }
 
 export function createInitialTestingContext(
@@ -20,6 +36,7 @@ export function createInitialTestingContext(
 ): EngineTestingContextState {
   return {
     selectedCategory: initialCategoryId,
+    searchMode: "live",
     searchFilters: [],
     searchResult: null,
     searchDurationMs: null,
@@ -27,6 +44,127 @@ export function createInitialTestingContext(
     testPage: 1,
     showQueryPlanJson: false,
     expandedDocRawIds: {},
+    testFeedbackDrafts: {},
+    testFeedbackSubmitting: {},
+    testFeedbackStatus: {},
+    testFeedbackErrors: {},
+  };
+}
+
+/**
+ * Normalize a search query identically to backend SearchTestFeedback.NormalizedQuery
+ * (trimmed, collapsed internal whitespace, lowercased, bounded to 500 chars).
+ */
+export function normalizeTestFeedbackQuery(query: string): string {
+  return query.trim().slice(0, 500).replace(/\s+/g, " ").toLowerCase().slice(0, 500);
+}
+
+/**
+ * Deterministic per-result key scoped by (normalized query, document_id, config_version, index_version).
+ */
+export function buildTestFeedbackKey(params: {
+  query: string;
+  documentId: string;
+  configVersion: number;
+  indexVersion: number;
+}): string {
+  return [
+    normalizeTestFeedbackQuery(params.query),
+    params.documentId.trim(),
+    `cfg:${params.configVersion}`,
+    `idx:${params.indexVersion}`,
+  ].join("|");
+}
+
+/**
+ * Guard that guarantees a saved tester feedback item strictly belongs to the active engine.
+ */
+export function isTestFeedbackForActiveEngine(
+  item: PlatformTestFeedbackItem | null | undefined,
+  activeCategoryId: string,
+): item is PlatformTestFeedbackItem {
+  if (!item || !activeCategoryId) return false;
+  return (
+    item.category_id.trim().toLowerCase() === activeCategoryId.trim().toLowerCase()
+  );
+}
+
+/**
+ * Find an existing saved tester evaluation matching (category, normalized query, document, versions).
+ */
+export function findSavedTestFeedbackForResult(
+  items: PlatformTestFeedbackItem[] | null | undefined,
+  params: {
+    categoryId: string;
+    query: string;
+    documentId: string;
+    configVersion: number;
+    indexVersion: number;
+  },
+): PlatformTestFeedbackItem | null {
+  if (!items || items.length === 0 || !params.categoryId) return null;
+  const targetCategory = params.categoryId.trim().toLowerCase();
+  const targetQuery = normalizeTestFeedbackQuery(params.query);
+  const targetDoc = params.documentId.trim();
+  return (
+    items.find((item) => {
+      const itemNormQuery =
+        item.normalized_query !== undefined
+          ? item.normalized_query
+          : normalizeTestFeedbackQuery(item.query);
+      return (
+        item.category_id.trim().toLowerCase() === targetCategory &&
+        itemNormQuery === targetQuery &&
+        item.document_id.trim() === targetDoc &&
+        item.config_version === params.configVersion &&
+        item.index_version === params.indexVersion
+      );
+    }) ?? null
+  );
+}
+
+/**
+ * Merge an upserted tester feedback record into the loaded list and recalculate summary counts.
+ */
+export function upsertTestFeedbackInList(
+  current: PlatformTestFeedbackListResponse | null,
+  saved: PlatformTestFeedbackItem,
+): PlatformTestFeedbackListResponse {
+  if (!current) {
+    return {
+      total_count: 1,
+      relevant_count: saved.is_relevant ? 1 : 0,
+      not_relevant_count: saved.is_relevant ? 0 : 1,
+      items: [saved],
+    };
+  }
+
+  const existingIndex = current.items.findIndex(
+    (item) => item.test_feedback_id === saved.test_feedback_id,
+  );
+  if (existingIndex === -1) {
+    return {
+      total_count: current.total_count + 1,
+      relevant_count: current.relevant_count + (saved.is_relevant ? 1 : 0),
+      not_relevant_count: current.not_relevant_count + (saved.is_relevant ? 0 : 1),
+      items: [saved, ...current.items],
+    };
+  }
+
+  const previous = current.items[existingIndex];
+  let relevantCount = current.relevant_count;
+  let notRelevantCount = current.not_relevant_count;
+  if (previous.is_relevant !== saved.is_relevant) {
+    relevantCount = Math.max(0, relevantCount + (saved.is_relevant ? 1 : -1));
+    notRelevantCount = Math.max(0, notRelevantCount + (saved.is_relevant ? -1 : 1));
+  }
+
+  const remaining = current.items.filter((_, idx) => idx !== existingIndex);
+  return {
+    total_count: current.total_count,
+    relevant_count: relevantCount,
+    not_relevant_count: notRelevantCount,
+    items: [saved, ...remaining],
   };
 }
 
@@ -161,5 +299,87 @@ export class EngineRequestCoordinator {
       !token.signal.aborted &&
       token.categoryId === this.activeCategoryId
     );
+  }
+}
+
+export interface KeyedScopedRequestToken extends ScopedRequestToken {
+  readonly epoch: number;
+  readonly key: string;
+}
+
+/**
+ * Coordinates concurrent per-result async mutations (such as tester feedback upserts)
+ * within an active engine:
+ * - Multiple distinct result keys on the same engine can save concurrently.
+ * - Re-saving the same result key aborts only the superseded request for that key.
+ * - Switching engines (`setActiveCategory` / `invalidate`) aborts ALL in-flight
+ *   requests and increments the engine epoch so late responses/errors from a
+ *   previous engine are always rejected.
+ */
+export class EngineKeyedRequestCoordinator {
+  private epoch = 0;
+  private activeCategoryId: string;
+  private controllers = new Map<string, AbortController>();
+  private keySeq = new Map<string, number>();
+
+  constructor(initialCategoryId = "") {
+    this.activeCategoryId = initialCategoryId;
+  }
+
+  getActiveCategory(): string {
+    return this.activeCategoryId;
+  }
+
+  setActiveCategory(categoryId: string): void {
+    if (categoryId !== this.activeCategoryId) {
+      this.invalidate();
+      this.activeCategoryId = categoryId;
+    }
+  }
+
+  invalidate(): void {
+    this.epoch += 1;
+    for (const controller of this.controllers.values()) {
+      controller.abort();
+    }
+    this.controllers.clear();
+    this.keySeq.clear();
+  }
+
+  begin(categoryId: string, key: string): KeyedScopedRequestToken {
+    if (categoryId !== this.activeCategoryId) {
+      this.invalidate();
+      this.activeCategoryId = categoryId;
+    }
+    const existing = this.controllers.get(key);
+    if (existing) {
+      existing.abort();
+    }
+    const nextSeq = (this.keySeq.get(key) ?? 0) + 1;
+    this.keySeq.set(key, nextSeq);
+    const controller = new AbortController();
+    this.controllers.set(key, controller);
+    return {
+      epoch: this.epoch,
+      requestId: nextSeq,
+      categoryId,
+      key,
+      signal: controller.signal,
+    };
+  }
+
+  isCurrent(token: KeyedScopedRequestToken): boolean {
+    return (
+      token.epoch === this.epoch &&
+      token.categoryId === this.activeCategoryId &&
+      !token.signal.aborted &&
+      this.keySeq.get(token.key) === token.requestId
+    );
+  }
+
+  finish(token: KeyedScopedRequestToken): void {
+    if (this.isCurrent(token)) {
+      this.controllers.delete(token.key);
+    }
   }
 }

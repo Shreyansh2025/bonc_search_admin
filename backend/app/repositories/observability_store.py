@@ -1437,14 +1437,30 @@ def get_kpi_metrics(
     start_utc: str | None = None,
     end_utc: str | None = None,
     category: str | None = None,
+    include_admin: bool = False,
+    surface: str | None = None,
     top_endpoints_limit: int = 10,
     recent_failures_limit: int = 20,
 ) -> dict[str, Any]:
-    """Return combined KPI overview with search KPIs, API failure monitoring, and feedback summary."""
+    """Return combined KPI overview with search KPIs, API failure monitoring, and feedback summary.
+
+    By default (``surface=None``, ``include_admin=False``), Search KPIs measure
+    ``surface="public"`` traffic only so admin testing does not distort production
+    volume or zero-result rates. Pass ``include_admin=True`` or ``surface="all"``/``"admin"``
+    to include admin test searches explicitly.
+    """
     if not 1 <= top_endpoints_limit <= 50:
         raise ValueError("top_endpoints_limit must be between 1 and 50")
     if not 1 <= recent_failures_limit <= 100:
         raise ValueError("recent_failures_limit must be between 1 and 100")
+
+    if surface is not None:
+        cleaned_surface = surface.strip().lower()
+        if cleaned_surface not in {"public", "admin", "all"}:
+            raise ValueError("surface must be one of 'public', 'admin', or 'all'")
+        query_surface: str | None = None if cleaned_surface == "all" else cleaned_surface
+    else:
+        query_surface = None if include_admin else "public"
 
     start_dt, end_dt, end_is_exclusive = validate_utc_window(start_utc, end_utc)
     cleaned_category = category.strip().lower() if category and category.strip() else None
@@ -1453,6 +1469,7 @@ def get_kpi_metrics(
         end_dt=end_dt,
         end_is_exclusive=end_is_exclusive,
         category=cleaned_category,
+        surface=query_surface,
     )
     search_summary_stmt = _search_summary_select(search_conditions)
 
@@ -1495,6 +1512,8 @@ def get_kpi_metrics(
             "start_utc": start_utc,
             "end_utc": end_utc,
             "category": cleaned_category,
+            "surface": query_surface or "all",
+            "include_admin": query_surface != "public",
         },
         "search_kpis": {
             "total_search_attempts": total_attempts,
