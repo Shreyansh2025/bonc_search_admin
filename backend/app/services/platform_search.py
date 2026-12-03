@@ -31,6 +31,10 @@ from app.services.platform_common import (
     shares_any_word,
 )
 from app.services.query_understanding import (
+    DiscreteValueMatcher,
+    _STOP_WORDS as _SHARED_STOP_WORDS,
+    _can_index_discrete_field_values,
+    build_discrete_value_matcher,
     contains_phrase as _contains_phrase,
     interpret_query,
     normalise_query,
@@ -44,7 +48,7 @@ from app.services.ranking_v2 import (
     score_bm25f,
 )
 
-_STOP_WORDS = {"a", "an", "and", "at", "for", "in", "near", "of", "on", "the", "to", "with"}
+_STOP_WORDS = _SHARED_STOP_WORDS
 _INDEX_LOCK = threading.RLock()
 _CATEGORY_BUILD_LOCKS: dict[str, threading.Lock] = {}
 
@@ -59,6 +63,8 @@ class CategoryIndex:
     field_values: dict[str, set[str]]
     document_id_lookup: dict[str, set[int]] = field(default_factory=dict)
     ranking_statistics: dict[str, Any] = field(default_factory=dict)
+    discrete_matcher: DiscreteValueMatcher | None = None
+    doc_discrete_values: list[dict[str, set[str]]] = field(default_factory=list)
     config_version: int | None = None
     config_signature: str | None = None
     index_signature: str | None = None
@@ -264,32 +270,47 @@ def _build_category_index(
         vectors_index = faiss.IndexFlatIP(EMBEDDING_DIM)
         vectors_index.add(vectors)
 
-    combined_text = lambda doc: _field_text(config, doc)
+    # Index actual searchable field values only (never synthetic field labels like "Business Type"),
+    # so common label words cannot pollute vocabulary or pull unrelated docs into inverted_index.
+    combined_text = lambda doc: _field_values_text(config, doc)
     vocabulary = build_vocabulary(documents, combined_text)
     inverted_index = build_inverted_index(documents, combined_text)
     field_values: dict[str, set[str]] = {}
+    doc_discrete_values: list[dict[str, set[str]]] = [{} for _ in documents]
     for field_cfg in config.fields:
         if not field_cfg.searchable and not field_cfg.filterable:
             continue
-        if not supports_discrete_field_values(field_cfg):
+        if not _can_index_discrete_field_values(field_cfg):
             field_values[field_cfg.key] = set()
             continue
         values: set[str] = set()
-        for document in documents:
+        min_value_length = (
+            1
+            if field_cfg.role == "skill"
+            or field_cfg.data_type in {"integer", "number", "boolean"}
+            else 2
+        )
+        for doc_pos, document in enumerate(documents):
             raw_value = document.get("fields", {}).get(field_cfg.key)
             if raw_value is None:
                 continue
+            doc_norm_set: set[str] = set()
             for clean_item in split_field_values(raw_value):
-                min_value_length = (
-                    1
-                    if field_cfg.role == "skill"
-                    or field_cfg.data_type in {"integer", "number", "boolean"}
-                    else 2
-                )
-                normalized_item = _normalise(clean_item).replace(" ", "")
-                if len(normalized_item) >= min_value_length:
+                normalized_item = _normalise(clean_item)
+                if not normalized_item:
+                    continue
+                doc_norm_set.add(normalized_item)
+                if len(normalized_item.replace(" ", "")) >= min_value_length:
                     values.add(clean_item)
+            if doc_norm_set:
+                doc_discrete_values[doc_pos][field_cfg.key] = doc_norm_set
         field_values[field_cfg.key] = values
+
+    discrete_matcher = build_discrete_value_matcher(
+        config,
+        documents,
+        field_values=field_values,
+    )
 
     document_id_lookup: dict[str, set[int]] = {}
     for position, document in enumerate(documents):
@@ -306,6 +327,8 @@ def _build_category_index(
         field_values=field_values,
         document_id_lookup=document_id_lookup,
         ranking_statistics=build_corpus_statistics(config, documents),
+        discrete_matcher=discrete_matcher,
+        doc_discrete_values=doc_discrete_values,
         config_version=config_version,
         config_signature=config.model_dump_json(),
         index_signature=category_store.index_structure_signature(config),
@@ -519,8 +542,25 @@ def _semantic_candidate_is_acceptable(
     document: dict[str, Any],
     *,
     synonym_expansions: list[dict[str, Any]] | None = None,
+    cached_doc_fields: dict[str, tuple[Counter[str], int, str]] | None = None,
 ) -> bool:
-    """Reject medium-confidence candidates supported by only one generic concept."""
+    """Validate a semantic FAISS candidate against configured confidence bands.
+
+    - Scores >= ``semantic_high_confidence_score`` pass without requiring literal overlap.
+    - Scores in ``[semantic_min_score, semantic_high_confidence_score)`` require literal
+      overlap on content-bearing fields (excluding pure location fields on multi-concept
+      queries so geographic overlap alone cannot validate unrelated semantic hits):
+        * >= 2 matched concepts (or all concepts for a 1-concept query) pass at ``semantic_min_score``;
+        * 1 matched concept on a multi-concept query passes when
+          ``score >= max(semantic_min_score, semantic_high_confidence_score - 20.0)``.
+    """
+    min_score = float(config.rules.semantic_min_score)
+    high_conf = float(config.rules.semantic_high_confidence_score)
+    if score < min_score:
+        return False
+    if score >= high_conf:
+        return True
+
     expansions = synonym_expansions or []
     primary_synonym_tokens = {
         token
@@ -535,20 +575,7 @@ def _semantic_candidate_is_acceptable(
         )
     )
 
-    normalised_target = _normalise(_field_values_text(config, document))
-    target_tokens = {
-        variant
-        for token in normalised_target.split()
-        if token not in _STOP_WORDS
-        for variant in _token_forms(token)
-    }
-
-    matched_concepts = 0
-    for token in direct_concepts:
-        if any(variant in target_tokens for variant in _token_forms(token)):
-            matched_concepts += 1
-
-    valid_expansions = 0
+    valid_expansions_phrases: list[list[str]] = []
     for expansion in expansions:
         primary = _normalise(expansion.get("matched_term", ""))
         alternatives = [
@@ -557,21 +584,67 @@ def _semantic_candidate_is_acceptable(
             if _normalise(term)
         ]
         phrases = ([primary] if primary else []) + alternatives
-        if not phrases:
-            continue
-        valid_expansions += 1
-        if any(_contains_phrase(normalised_target, phrase) for phrase in phrases):
+        if phrases:
+            valid_expansions_phrases.append(phrases)
+
+    total_concepts = len(direct_concepts) + len(valid_expansions_phrases)
+    if total_concepts == 0:
+        return False
+
+    # Prefer semantic non-location fields for multi-concept overlap checks so matching
+    # only a city/state cannot validate a weak semantic match; fall back to all searchable fields.
+    content_fields = [
+        f
+        for f in config.fields
+        if f.searchable and f.semantic and f.role != "location"
+    ]
+    if total_concepts == 1 or not content_fields:
+        selected_fields = [f for f in config.fields if f.searchable]
+    else:
+        selected_fields = content_fields
+
+    target_tokens: set[str] = set()
+    padded_parts: list[str] = []
+    if cached_doc_fields is not None:
+        for f in selected_fields:
+            entry = cached_doc_fields.get(f.key)
+            if entry is None:
+                continue
+            tf_counter, _flen, padded_phrase = entry
+            padded_parts.append(padded_phrase)
+            for tok in tf_counter:
+                if tok not in _STOP_WORDS:
+                    target_tokens.update(_token_forms(tok))
+        padded_target = "".join(padded_parts)
+    else:
+        doc_values = document.get("fields", {})
+        joined = " ".join(
+            _normalise(doc_values.get(f.key))
+            for f in selected_fields
+            if doc_values.get(f.key) is not None
+        ).strip()
+        padded_target = f" {joined} " if joined else ""
+        for tok in joined.split():
+            if tok not in _STOP_WORDS:
+                target_tokens.update(_token_forms(tok))
+
+    matched_concepts = 0
+    for token in direct_concepts:
+        if any(variant in target_tokens for variant in _token_forms(token)):
             matched_concepts += 1
 
-    total_concepts = len(direct_concepts) + valid_expansions
-    required_overlap = min(2, total_concepts)
-    if total_concepts and matched_concepts >= required_overlap:
+    for phrases in valid_expansions_phrases:
+        if padded_target and any(f" {phrase} " in padded_target for phrase in phrases):
+            matched_concepts += 1
+
+    if total_concepts == 1:
+        return matched_concepts >= 1
+    if matched_concepts >= 2:
         return True
-    semantic_only_threshold = min(
-        100.0,
-        max(90.0, config.rules.semantic_high_confidence_score + 10.0),
-    )
-    return score >= semantic_only_threshold
+    if matched_concepts == 1:
+        partial_overlap_floor = max(min_score, high_conf - 20.0)
+        return score >= partial_overlap_floor
+    return False
 
 
 def _parse_boolean(value: Any) -> bool | None:
@@ -847,18 +920,21 @@ def _apply_result_filters(
     required_constraints = [
         item for item in constraints if item.get("applied_as") == "hard_filter"
     ]
-    eligible: set[int] = set()
-    for position, document in enumerate(documents):
-        matches_required = all(
-            _document_matches_query_constraint(document, fields[item["field"]], item)
-            for item in required_constraints
-        )
-        matches_explicit = all(
-            _document_matches_filter(document, fields[item["field"]], item)
-            for item in explicit_filters
-        )
-        if matches_required and matches_explicit:
-            eligible.add(position)
+    if not required_constraints and not explicit_filters:
+        eligible = set(range(len(documents)))
+    else:
+        eligible = set()
+        for position, document in enumerate(documents):
+            matches_required = all(
+                _document_matches_query_constraint(document, fields[item["field"]], item)
+                for item in required_constraints
+            )
+            matches_explicit = all(
+                _document_matches_filter(document, fields[item["field"]], item)
+                for item in explicit_filters
+            )
+            if matches_required and matches_explicit:
+                eligible.add(position)
 
     info = {
         "filters_applied": bool(required_constraints or explicit_filters),
@@ -870,12 +946,11 @@ def _apply_result_filters(
     return eligible, info
 
 
-def _preferred_constraint_bonus(
-    document: dict[str, Any],
+def _prepare_preferred_hints(
     config: CategoryConfig,
     constraints: list[dict[str, Any]],
-) -> float:
-    """Apply a small generic boost for recognized field values."""
+) -> tuple[list[dict[str, Any]], float]:
+    """Precompute normalized preferred-hint structures once per query for O(1) doc scoring."""
     fields = {field_cfg.key: field_cfg for field_cfg in config.fields}
     hints = [
         item
@@ -883,7 +958,7 @@ def _preferred_constraint_bonus(
         if item.get("applied_as") == "ranking_hint_only" and item.get("field") in fields
     ]
     if not hints:
-        return 0.0
+        return [], 0.0
 
     role_boosts = {
         "title": 1.5,
@@ -893,16 +968,107 @@ def _preferred_constraint_bonus(
         "description": 0.8,
         "general": 0.8,
     }
-    matched_weight = 0.0
+    prepared: list[dict[str, Any]] = []
     total_weight = 0.0
     for item in hints:
         field_cfg = fields[item["field"]]
+        expected_values = item.get("values", [])
+        if not expected_values:
+            continue
         weight = max(float(field_cfg.weight), 1.0) * role_boosts.get(field_cfg.role, 0.8)
         total_weight += weight
-        matched_weight += weight * _query_constraint_match_ratio(
-            document, field_cfg, item
+        keys = list(dict.fromkeys(str(v) for v in expected_values))
+        norm_by_value = {k: _normalise(k) for k in keys}
+        maximal_keys: list[str] = []
+        subsumed_by: dict[str, list[str]] = {}
+        if field_cfg.query_match != "all":
+            for key in keys:
+                norm_key = norm_by_value[key]
+                enclosing = [
+                    other
+                    for other in keys
+                    if other != key
+                    and len(norm_by_value[other]) > len(norm_key)
+                    and _contains_phrase(norm_by_value[other], norm_key)
+                ]
+                if enclosing:
+                    longest_parent = max(enclosing, key=lambda it: len(norm_by_value[it]))
+                    subsumed_by.setdefault(longest_parent, []).append(key)
+                else:
+                    maximal_keys.append(key)
+            if not maximal_keys:
+                maximal_keys = keys
+        prepared.append(
+            {
+                "field_cfg": field_cfg,
+                "field_key": field_cfg.key,
+                "weight": weight,
+                "query_match": field_cfg.query_match,
+                "data_type": field_cfg.data_type,
+                "keys": keys,
+                "norm_by_value": norm_by_value,
+                "maximal_keys": maximal_keys,
+                "subsumed_by": subsumed_by,
+                "constraint": item,
+            }
         )
-    return round(6.0 * matched_weight / total_weight, 2) if total_weight else 0.0
+    return prepared, total_weight
+
+
+def _fast_preferred_constraint_bonus(
+    document: dict[str, Any],
+    doc_discrete: dict[str, set[str]] | None,
+    prepared_hints: list[dict[str, Any]],
+    total_weight: float,
+) -> float:
+    """Compute preferred-constraint bonus using pre-indexed doc values when available."""
+    if not prepared_hints or total_weight <= 0.0:
+        return 0.0
+
+    matched_weight = 0.0
+    for hint in prepared_hints:
+        field_key = hint["field_key"]
+        data_type = hint["data_type"]
+        if doc_discrete is not None and data_type in {"text", "keyword"}:
+            actual_norms = doc_discrete.get(field_key)
+            if not actual_norms:
+                continue
+            norm_by_value = hint["norm_by_value"]
+            if hint["query_match"] == "all":
+                ratio = (
+                    1.0
+                    if all(norm_by_value[k] in actual_norms for k in hint["keys"])
+                    else 0.0
+                )
+            else:
+                maximal_keys = hint["maximal_keys"]
+                subsumed_by = hint["subsumed_by"]
+                concept_sum = 0.0
+                for mk in maximal_keys:
+                    if norm_by_value[mk] in actual_norms:
+                        concept_sum += 1.0
+                    elif any(
+                        norm_by_value[sub] in actual_norms
+                        for sub in subsumed_by.get(mk, ())
+                    ):
+                        concept_sum += 0.5
+                ratio = concept_sum / len(maximal_keys)
+        else:
+            ratio = _query_constraint_match_ratio(
+                document, hint["field_cfg"], hint["constraint"]
+            )
+        matched_weight += hint["weight"] * ratio
+    return round(6.0 * matched_weight / total_weight, 2)
+
+
+def _preferred_constraint_bonus(
+    document: dict[str, Any],
+    config: CategoryConfig,
+    constraints: list[dict[str, Any]],
+) -> float:
+    """Apply a small generic boost for recognized field values."""
+    prepared_hints, total_weight = _prepare_preferred_hints(config, constraints)
+    return _fast_preferred_constraint_bonus(document, None, prepared_hints, total_weight)
 
 
 def _term_boost_adjustment(
@@ -948,6 +1114,35 @@ def _term_boost_adjustment(
     return round(total_boost, 2), matched_rules
 
 
+def _lexical_passes_rules(
+    details: dict[str, Any],
+    config: CategoryConfig,
+) -> bool:
+    """Evaluate generic CategoryRules lexical coverage and core-field gates."""
+    rules = config.rules
+    matched_count = len(details.get("matched_terms", []))
+    missing_count = len(details.get("missing_terms", []))
+    total_concepts = matched_count + missing_count
+
+    if rules.min_query_term_coverage > 0.0 and total_concepts >= 2:
+        concept_cov = float(details.get("concept_coverage", 0.0))
+        idf_cov = float(details.get("query_term_coverage", 0.0))
+        if max(concept_cov, idf_cov) < rules.min_query_term_coverage:
+            return False
+
+    if rules.require_core_field_match:
+        if not details.get("primary_field_match", False):
+            # Allow exact all-concept facet queries (e.g. category/role + location when every
+            # query concept matches) while rejecting metadata-only partial noise.
+            if not (
+                details.get("all_concepts_matched", False)
+                and details.get("category_or_primary_match", False)
+            ):
+                return False
+
+    return True
+
+
 def _execute_search_with_index(
     *,
     query: str,
@@ -971,7 +1166,12 @@ def _execute_search_with_index(
         else None
     )
     docs = index.documents
-    understanding = interpret_query(query, config, field_values=index.field_values)
+    understanding = interpret_query(
+        query,
+        config,
+        field_values=index.field_values,
+        discrete_matcher=index.discrete_matcher,
+    )
     lexical_query = correct_query(understanding["lexical_query"], index.vocabulary)
     explicit_filters = filters or []
     if public_field_keys is not None:
@@ -992,57 +1192,7 @@ def _execute_search_with_index(
         for term in expansion.get("alternatives", [])
     ]
     expanded_lexical_query = " ".join([lexical_query, *expansion_terms]).strip()
-
-    semantic_scores: dict[int, float] = {}
-    semantic_rejected_count = 0
-    if (
-        not exact_identifier_positions
-        and config.rules.semantic_enabled
-        and index.vectors_index is not None
-    ):
-        query_vector = get_model().encode([query], convert_to_numpy=True)
-        query_vector = np.asarray(query_vector, dtype="float32")
-        faiss.normalize_L2(query_vector)
-        limit = min(config.rules.semantic_candidate_limit, len(docs))
-        similarities, positions = index.vectors_index.search(query_vector, limit)
-        for similarity, position in zip(similarities[0], positions[0]):
-            if position < 0:
-                continue
-            semantic_score = max(0.0, float(similarity) * 100.0)
-            if not _semantic_candidate_is_acceptable(
-                semantic_score,
-                lexical_query,
-                config,
-                docs[int(position)],
-                synonym_expansions=synonym_expansions,
-            ):
-                semantic_rejected_count += 1
-                continue
-            if semantic_score >= config.rules.semantic_min_score:
-                semantic_scores[int(position)] = semantic_score
-            else:
-                semantic_rejected_count += 1
-
-    searchable_config_fields = {field_cfg.key: field_cfg for field_cfg in config.fields}
-    hint_constraints = [
-        item
-        for item in understanding.get("constraints", [])
-        if item.get("applied_as") == "ranking_hint_only"
-        and item.get("field") in searchable_config_fields
-    ]
-    hint_positions: set[int] = set()
-    if hint_constraints and not exact_identifier_positions:
-        for position in eligible_positions:
-            document = docs[position]
-            if any(
-                _document_matches_query_constraint(
-                    document,
-                    searchable_config_fields[item["field"]],
-                    item,
-                )
-                for item in hint_constraints
-            ):
-                hint_positions.add(position)
+    semantic_query = lexical_query or query
 
     lexical_terms = [
         token
@@ -1050,43 +1200,90 @@ def _execute_search_with_index(
         if token not in _STOP_WORDS
     ]
     lexical_positions = (
-        candidate_indices(expanded_lexical_query, index.inverted_index, len(docs))
+        candidate_indices(
+            " ".join(lexical_terms),
+            index.inverted_index,
+            len(docs),
+            fallback_to_all=False,
+        )
         if config.rules.lexical_enabled
         and not exact_identifier_positions
         and lexical_terms
         else set()
     )
-    candidate_positions = (
-        set(exact_identifier_positions)
-        if exact_identifier_positions
-        else lexical_positions | set(semantic_scores) | hint_positions
-    ) & eligible_positions
 
     ranking_statistics = index.ranking_statistics or build_corpus_statistics(config, docs)
+    doc_field_cache_list = ranking_statistics.get("doc_field_cache")
     lexical_evidence: dict[int, tuple[float, list[str], dict[str, Any]]] = {}
     if config.rules.lexical_enabled and not exact_identifier_positions:
         for position in lexical_positions & eligible_positions:
-            lexical_evidence[position] = score_bm25f(
+            evidence = score_bm25f(
                 lexical_query,
                 config,
                 docs[position],
                 ranking_statistics,
                 synonym_expansions=synonym_expansions,
                 stop_words=_STOP_WORDS,
+                doc_position=position,
             )
+            if evidence[0] > 0 and _lexical_passes_rules(evidence[2], config):
+                lexical_evidence[position] = evidence
 
     lexical_order = sorted(
-        (
-            position
-            for position, evidence in lexical_evidence.items()
-            if evidence[0] > 0
-        ),
+        lexical_evidence.keys(),
         key=lambda position: (
             lexical_evidence[position][0],
             lexical_evidence[position][2]["query_term_coverage"],
         ),
         reverse=True,
     )
+
+    semantic_scores: dict[int, float] = {}
+    semantic_rejected_count = 0
+    should_run_semantic = (
+        not exact_identifier_positions
+        and config.rules.semantic_enabled
+        and index.vectors_index is not None
+        and (
+            config.rules.semantic_trigger_mode == "always"
+            or len(lexical_order) < config.rules.lexical_result_threshold
+        )
+    )
+    if should_run_semantic:
+        query_vector = get_model().encode([semantic_query], convert_to_numpy=True)
+        query_vector = np.asarray(query_vector, dtype="float32")
+        faiss.normalize_L2(query_vector)
+        limit = min(config.rules.semantic_candidate_limit, len(docs))
+        similarities, positions = index.vectors_index.search(query_vector, limit)
+        for similarity, position in zip(similarities[0], positions[0]):
+            if position < 0:
+                continue
+            pos_int = int(position)
+            semantic_score = max(0.0, float(similarity) * 100.0)
+            cached_fields = (
+                doc_field_cache_list[pos_int]
+                if isinstance(doc_field_cache_list, list)
+                and 0 <= pos_int < len(doc_field_cache_list)
+                else None
+            )
+            if not _semantic_candidate_is_acceptable(
+                semantic_score,
+                lexical_query,
+                config,
+                docs[pos_int],
+                synonym_expansions=synonym_expansions,
+                cached_doc_fields=cached_fields,
+            ):
+                semantic_rejected_count += 1
+                continue
+            semantic_scores[pos_int] = semantic_score
+
+    candidate_positions = (
+        set(exact_identifier_positions)
+        if exact_identifier_positions
+        else set(lexical_order) | set(semantic_scores)
+    ) & eligible_positions
+
     semantic_order = sorted(
         (position for position in semantic_scores if position in eligible_positions),
         key=lambda position: semantic_scores[position],
@@ -1118,27 +1315,39 @@ def _execute_search_with_index(
         default=0.0,
     )
 
-    scored: list[dict[str, Any]] = []
+    prepared_hints, preferred_total_weight = _prepare_preferred_hints(
+        config, understanding.get("constraints", [])
+    )
+    doc_discrete_list = index.doc_discrete_values if len(index.doc_discrete_values) == len(docs) else None
+    has_term_boosts = bool(getattr(config, "term_boosts", None))
+    lex_weight = config.rules.lexical_weight if config.rules.lexical_enabled else 0.0
+    sem_weight = config.rules.semantic_weight if config.rules.semantic_enabled else 0.0
+    min_score_cutoff = float(config.rules.min_score_cutoff)
+
+    empty_lexical_details: dict[str, Any] = {
+        "bm25f_raw": 0.0,
+        "query_term_coverage": 0.0,
+        "concept_coverage": 0.0,
+        "matched_terms": [],
+        "missing_terms": [],
+        "matched_term_fields": {},
+        "title_coverage": 0.0,
+        "non_semantic_title_coverage": 0.0,
+        "primary_field_match": False,
+        "category_or_primary_match": False,
+        "all_concepts_matched": False,
+        "phrase_score": 0.0,
+        "phrase_match": False,
+    }
+
+    # Keep lightweight tuples during scoring/sorting/flooring; serialize full dicts ONLY for page_size slice.
+    scored_entries: list[tuple[bool, float, float, float, float, int, list[str], dict[str, Any], float, float, float, float, list[dict[str, Any]]]] = []
     for position in sorted(candidate_positions):
         document = docs[position]
         exact_identifier_match = position in exact_identifier_positions
         lexical_score, matched_fields, lexical_details = lexical_evidence.get(
             position,
-            (
-                0.0,
-                [],
-                {
-                    "bm25f_raw": 0.0,
-                    "query_term_coverage": 0.0,
-                    "matched_terms": [],
-                    "missing_terms": [],
-                    "matched_term_fields": {},
-                    "title_coverage": 0.0,
-                    "non_semantic_title_coverage": 0.0,
-                    "phrase_score": 0.0,
-                    "phrase_match": False,
-                },
-            ),
+            (0.0, [], empty_lexical_details),
         )
         semantic_score = semantic_scores.get(position, 0.0)
         if exact_identifier_match:
@@ -1147,34 +1356,39 @@ def _execute_search_with_index(
             lexical_details = {
                 "bm25f_raw": 0.0,
                 "query_term_coverage": 1.0,
+                "concept_coverage": 1.0,
                 "matched_terms": ["document_id"],
                 "missing_terms": [],
                 "matched_term_fields": {"document_id": ["document_id"]},
                 "title_coverage": 1.0,
                 "non_semantic_title_coverage": 0.0,
+                "primary_field_match": True,
+                "category_or_primary_match": True,
+                "all_concepts_matched": True,
                 "phrase_score": 0.0,
                 "phrase_match": False,
             }
 
         lexical_rank = lexical_ranks.get(position)
         semantic_rank = semantic_ranks.get(position)
-        preferred_bonus = _preferred_constraint_bonus(
-            document, config, understanding.get("constraints", [])
-        )
-        if (
-            not exact_identifier_match
-            and lexical_score <= 0
-            and semantic_score <= 0
-            and preferred_bonus <= 0
-        ):
+        if not exact_identifier_match and lexical_score <= 0 and semantic_score <= 0:
             continue
+
+        preferred_bonus = (
+            _fast_preferred_constraint_bonus(
+                document,
+                doc_discrete_list[position] if doc_discrete_list is not None else None,
+                prepared_hints,
+                preferred_total_weight,
+            )
+            if prepared_hints
+            else 0.0
+        )
 
         raw_rrf = 0.0
         if exact_identifier_match:
             base_score = 100.0
         elif hybrid_available:
-            lex_weight = config.rules.lexical_weight if config.rules.lexical_enabled else 0.0
-            sem_weight = config.rules.semantic_weight if config.rules.semantic_enabled else 0.0
             raw_rrf = reciprocal_rank_fusion_score(
                 lexical_rank,
                 semantic_rank,
@@ -1210,18 +1424,79 @@ def _execute_search_with_index(
         else:
             base_score = semantic_score
 
-        if not exact_identifier_match and base_score <= 0 and preferred_bonus <= 0:
+        if not exact_identifier_match and base_score <= 0:
             continue
 
         if exact_identifier_match:
             term_boost_total, matched_term_boosts = 0.0, []
             score = 100.0
         else:
-            term_boost_total, matched_term_boosts = _term_boost_adjustment(
-                document, config
-            )
+            if has_term_boosts:
+                term_boost_total, matched_term_boosts = _term_boost_adjustment(
+                    document, config
+                )
+            else:
+                term_boost_total, matched_term_boosts = 0.0, []
             score = max(0.0, min(100.0, base_score + preferred_bonus + term_boost_total))
+            if min_score_cutoff > 0.0 and score < min_score_cutoff:
+                continue
 
+        rounded_score = round(score, 2)
+        rounded_lex = round(lexical_score, 2)
+        rounded_sem = round(semantic_score, 2)
+        scored_entries.append(
+            (
+                exact_identifier_match,
+                rounded_score,
+                rounded_lex,
+                rounded_sem,
+                lexical_details["query_term_coverage"],
+                position,
+                matched_fields,
+                lexical_details,
+                raw_rrf,
+                base_score,
+                preferred_bonus,
+                term_boost_total,
+                matched_term_boosts,
+            )
+        )
+
+    scored_entries.sort(
+        key=lambda item: (item[0], item[1], item[2], item[3], item[4]),
+        reverse=True,
+    )
+    if config.rules.relative_score_floor > 0.0 and scored_entries:
+        top_score = float(scored_entries[0][1])
+        score_floor = top_score * float(config.rules.relative_score_floor)
+        scored_entries = [
+            item
+            for item in scored_entries
+            if item[0] or float(item[1]) >= score_floor
+        ]
+    total = len(scored_entries)
+    offset = (page - 1) * page_size
+    page_entries = scored_entries[offset : offset + page_size]
+
+    page_results: list[dict[str, Any]] = []
+    for (
+        exact_identifier_match,
+        rounded_score,
+        rounded_lex,
+        rounded_sem,
+        _query_cov,
+        position,
+        matched_fields,
+        lexical_details,
+        raw_rrf,
+        base_score,
+        preferred_bonus,
+        term_boost_total,
+        matched_term_boosts,
+    ) in page_entries:
+        document = docs[position]
+        lexical_rank = lexical_ranks.get(position)
+        semantic_rank = semantic_ranks.get(position)
         exposed_matched_fields = (
             [
                 key
@@ -1288,35 +1563,23 @@ def _execute_search_with_index(
             if public_field_keys is not None
             else doc_fields
         )
-        result = {
-            "id": document["document_id"],
-            "title": document.get("title") or document["document_id"],
-            "fields": exposed_fields,
-            "metadata": document.get("metadata", {}),
-            "score": round(score, 2),
-            "lexical_score": round(lexical_score, 2),
-            "phrase_score": round(lexical_details["phrase_score"], 2),
-            "semantic_score": round(semantic_score, 2),
-            "preferred_filter_bonus": preferred_bonus,
-            "matched_fields": exposed_matched_fields,
-            "ranking_signals": ranking_signals,
-            "exact_identifier_match": exact_identifier_match,
-            "category": category_id,
-        }
-        scored.append(result)
-
-    scored.sort(
-        key=lambda item: (
-            item["exact_identifier_match"],
-            item["score"],
-            item["lexical_score"],
-            item["semantic_score"],
-            item["ranking_signals"]["query_term_coverage"],
-        ),
-        reverse=True,
-    )
-    total = len(scored)
-    offset = (page - 1) * page_size
+        page_results.append(
+            {
+                "id": document["document_id"],
+                "title": document.get("title") or document["document_id"],
+                "fields": exposed_fields,
+                "metadata": document.get("metadata", {}),
+                "score": rounded_score,
+                "lexical_score": rounded_lex,
+                "phrase_score": round(lexical_details["phrase_score"], 2),
+                "semantic_score": rounded_sem,
+                "preferred_filter_bonus": preferred_bonus,
+                "matched_fields": exposed_matched_fields,
+                "ranking_signals": ranking_signals,
+                "exact_identifier_match": exact_identifier_match,
+                "category": category_id,
+            }
+        )
     if public_field_keys is not None:
         exposed_matched_values = {
             k: v
@@ -1372,18 +1635,19 @@ def _execute_search_with_index(
             "lexical_query": lexical_query,
             "expanded_lexical_query": expanded_lexical_query,
             "synonym_expansions": synonym_expansions,
-            "semantic_query": query,
+            "semantic_query": semantic_query,
             **exposed_filter_info,
             "ranking_engine": "bm25f_rrf_v2",
             "ranking_fusion": "reciprocal_rank_fusion" if hybrid_available else "single_channel",
             "lexical_candidates": len(lexical_order),
+            "semantic_triggered": should_run_semantic,
             "semantic_candidates_kept": len(semantic_order),
             "semantic_candidates_rejected": semantic_rejected_count,
             "semantic_high_confidence_score": config.rules.semantic_high_confidence_score,
             "explanation": exposed_understanding["explanation"],
         },
         "corrected_query": lexical_query,
-        "data": scored[offset : offset + page_size],
+        "data": page_results,
         "total_count": total,
         "page": page,
         "page_size": page_size,

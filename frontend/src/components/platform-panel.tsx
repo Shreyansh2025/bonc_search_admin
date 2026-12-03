@@ -57,6 +57,7 @@ import {
   type PlatformSourceRelationship,
   type PlatformJoinViewPreview,
   type PlatformSourceValidation,
+  type SemanticTriggerMode,
 } from "../lib/search-api";
 
 export type PlatformPanelMode = "all" | "engines" | "testing" | "feedback";
@@ -174,6 +175,12 @@ const DEFAULT_RULES = {
   semantic_candidate_limit: 50,
   lexical_weight: 0.65,
   semantic_weight: 0.35,
+  min_score_cutoff: 0,
+  relative_score_floor: 0,
+  min_query_term_coverage: 0,
+  require_core_field_match: false,
+  semantic_trigger_mode: "always" as SemanticTriggerMode,
+  lexical_result_threshold: 20,
 };
 
 function getError(error: unknown, fallback: string): string {
@@ -263,6 +270,13 @@ export default function PlatformPanel({
   const [lexicalEnabled, setLexicalEnabled] = useState(true);
   const [semanticEnabled, setSemanticEnabled] = useState(true);
   const [candidateLimit, setCandidateLimit] = useState(50);
+  const [minScoreCutoff, setMinScoreCutoff] = useState(0);
+  const [relativeScoreFloor, setRelativeScoreFloor] = useState(0);
+  const [minQueryTermCoverage, setMinQueryTermCoverage] = useState(0);
+  const [requireCoreFieldMatch, setRequireCoreFieldMatch] = useState(false);
+  const [semanticTriggerMode, setSemanticTriggerMode] =
+    useState<SemanticTriggerMode>("always");
+  const [lexicalResultThreshold, setLexicalResultThreshold] = useState(20);
   const [editingVersion, setEditingVersion] = useState<number | null>(null);
   const [showEditorForm, setShowEditorForm] = useState(false);
   const [diffTargetVersion, setDiffTargetVersion] = useState<number | null>(null);
@@ -769,6 +783,12 @@ export default function PlatformPanel({
       setLexicalEnabled(draft.rules.lexical_enabled);
       setSemanticEnabled(draft.rules.semantic_enabled);
       setCandidateLimit(draft.rules.semantic_candidate_limit);
+      setMinScoreCutoff(draft.rules.min_score_cutoff);
+      setRelativeScoreFloor(draft.rules.relative_score_floor);
+      setMinQueryTermCoverage(draft.rules.min_query_term_coverage);
+      setRequireCoreFieldMatch(draft.rules.require_core_field_match);
+      setSemanticTriggerMode(draft.rules.semantic_trigger_mode);
+      setLexicalResultThreshold(draft.rules.lexical_result_threshold);
     },
     [],
   );
@@ -801,6 +821,12 @@ export default function PlatformPanel({
         semantic_candidate_limit: candidateLimit,
         lexical_weight: lexicalWeight,
         semantic_weight: semanticWeight,
+        min_score_cutoff: minScoreCutoff,
+        relative_score_floor: relativeScoreFloor,
+        min_query_term_coverage: minQueryTermCoverage,
+        require_core_field_match: requireCoreFieldMatch,
+        semantic_trigger_mode: semanticTriggerMode,
+        lexical_result_threshold: lexicalResultThreshold,
       },
       instructions: instructions.trim() || null,
       term_boosts: termBoostDiagnostics.validRules,
@@ -819,12 +845,18 @@ export default function PlatformPanel({
     idColumn,
     instructions,
     lexicalEnabled,
+    lexicalResultThreshold,
     lexicalWeight,
     maxRecords,
+    minQueryTermCoverage,
     minScore,
+    minScoreCutoff,
     publicEnabled,
+    relativeScoreFloor,
+    requireCoreFieldMatch,
     schema,
     semanticEnabled,
+    semanticTriggerMode,
     semanticWeight,
     sourceFilters,
     sourceType,
@@ -880,6 +912,12 @@ export default function PlatformPanel({
     setLexicalEnabled(true);
     setSemanticEnabled(true);
     setCandidateLimit(50);
+    setMinScoreCutoff(0);
+    setRelativeScoreFloor(0);
+    setMinQueryTermCoverage(0);
+    setRequireCoreFieldMatch(false);
+    setSemanticTriggerMode("always");
+    setLexicalResultThreshold(20);
     setPublicEnabled(false);
     setChangeReason("");
     setShowEditorForm(true);
@@ -2838,7 +2876,7 @@ export default function PlatformPanel({
                       onChange={(e) => setHighConfidenceScore(Number(e.target.value))}
                     />
                     <small>
-                      No-overlap semantic candidates require score ≥ max(90, base + 10).
+                      No-overlap semantic candidates require score ≥ base.
                     </small>
                   </label>
                   <label className="setting-field">
@@ -2873,6 +2911,80 @@ export default function PlatformPanel({
                       onChange={(e) => setSemanticWeight(Number(e.target.value))}
                     />
                   </label>
+                  <label className="setting-field">
+                    <span>Minimum Score Cutoff (0–100)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value={minScoreCutoff}
+                      onChange={(e) => setMinScoreCutoff(Number(e.target.value))}
+                    />
+                    <small>
+                      Drop weak results below this final score (0 = disabled).
+                    </small>
+                  </label>
+                  <label className="setting-field">
+                    <span>Relative Score Floor (0–1)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={relativeScoreFloor}
+                      onChange={(e) => setRelativeScoreFloor(Number(e.target.value))}
+                    />
+                    <small>
+                      Drop tail hits below top_score × floor (0 = disabled).
+                    </small>
+                  </label>
+                  <label className="setting-field">
+                    <span>Min Query Term Coverage (0–1)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={minQueryTermCoverage}
+                      onChange={(e) =>
+                        setMinQueryTermCoverage(Number(e.target.value))
+                      }
+                    />
+                    <small>
+                      Minimum concept coverage for multi-term lexical matches (0 = disabled).
+                    </small>
+                  </label>
+                  <label className="setting-field">
+                    <span>Semantic Trigger Mode</span>
+                    <select
+                      value={semanticTriggerMode}
+                      onChange={(e) =>
+                        setSemanticTriggerMode(
+                          e.target.value === "fallback" ? "fallback" : "always",
+                        )
+                      }
+                    >
+                      <option value="always">Always (Hybrid)</option>
+                      <option value="fallback">Fallback Only (When Lexical &lt; Threshold)</option>
+                    </select>
+                  </label>
+                  <label className="setting-field">
+                    <span>Lexical Result Threshold (1–500)</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="500"
+                      step="1"
+                      value={lexicalResultThreshold}
+                      onChange={(e) =>
+                        setLexicalResultThreshold(Number(e.target.value))
+                      }
+                    />
+                    <small>
+                      Used when Semantic Trigger Mode is set to Fallback Only.
+                    </small>
+                  </label>
                   <div className="setting-field">
                     <span>Engine Flags</span>
                     <label className="platform-checkbox">
@@ -2902,10 +3014,20 @@ export default function PlatformPanel({
                     <label className="platform-checkbox">
                       <input
                         type="checkbox"
+                        checked={requireCoreFieldMatch}
+                        onChange={(e) =>
+                          setRequireCoreFieldMatch(e.target.checked)
+                        }
+                      />
+                      Require Core Field Match (Title / Skill / Category)
+                    </label>
+                    <label className="platform-checkbox">
+                      <input
+                        type="checkbox"
                         checked={publicEnabled}
                         onChange={(e) => setPublicEnabled(e.target.checked)}
                       />
-                      Allow Unauthenticated Public Search (Keep OFF for People)
+                      Allow Unauthenticated Public Search
                     </label>
                   </div>
                   <label className="setting-field wide">

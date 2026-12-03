@@ -1015,5 +1015,48 @@ describe("Search Admin Engine Testing dropdown switching & async race protection
       publicVisDiff.changes.some((c) => c.label === 'Field "location".public_visible'),
       true,
     );
+
+    // 8. P1 CategoryRules fields are preserved in draft extraction, version diff, and PlatformPanel
+    const p1Config = {
+      ...peopleBase,
+      rules: {
+        ...peopleBase.rules,
+        min_score_cutoff: 35,
+        relative_score_floor: 0.4,
+        min_query_term_coverage: 0.5,
+        require_core_field_match: true,
+        semantic_trigger_mode: "fallback" as const,
+        lexical_result_threshold: 15,
+      },
+    };
+    const p1Draft = extractFullDraftFromConfig(p1Config);
+    assert.equal(p1Draft.rules.min_score_cutoff, 35);
+    assert.equal(p1Draft.rules.relative_score_floor, 0.4);
+    assert.equal(p1Draft.rules.min_query_term_coverage, 0.5);
+    assert.equal(p1Draft.rules.require_core_field_match, true);
+    assert.equal(p1Draft.rules.semantic_trigger_mode, "fallback");
+    assert.equal(p1Draft.rules.lexical_result_threshold, 15);
+    const p1Diff = computeCategoryConfigDiff(peopleBase, p1Config);
+    assert.equal(p1Diff.hasChanges, true);
+    assert.equal(p1Diff.requiresIndexRebuild, false);
+    for (const ruleKey of [
+      "min_score_cutoff",
+      "relative_score_floor",
+      "min_query_term_coverage",
+      "require_core_field_match",
+      "semantic_trigger_mode",
+      "lexical_result_threshold",
+    ]) {
+      assert.equal(
+        p1Diff.changes.some((c) => c.label === `Rule "${ruleKey}"`),
+        true,
+        `expected diff to track ${ruleKey}`,
+      );
+      assert.equal(
+        panelSrc.includes(ruleKey),
+        true,
+        `expected platform-panel.tsx to wire ${ruleKey}`,
+      );
+    }
   });
 });

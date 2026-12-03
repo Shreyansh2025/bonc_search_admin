@@ -156,6 +156,12 @@ class CategoryRules(StrictModel):
     semantic_candidate_limit: int = Field(default=50, ge=1, le=200)
     lexical_weight: float = Field(default=0.65, ge=0.0, le=1.0)
     semantic_weight: float = Field(default=0.35, ge=0.0, le=1.0)
+    min_score_cutoff: float = Field(default=0.0, ge=0.0, le=100.0)
+    relative_score_floor: float = Field(default=0.0, ge=0.0, le=1.0)
+    min_query_term_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    require_core_field_match: bool = False
+    semantic_trigger_mode: Literal["always", "fallback"] = "always"
+    lexical_result_threshold: int = Field(default=20, ge=1, le=500)
 
     @model_validator(mode="after")
     def at_least_one_search_method(self) -> "CategoryRules":

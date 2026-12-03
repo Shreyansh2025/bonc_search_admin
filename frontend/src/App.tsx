@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import PlatformPanel, { type PlatformPanelMode } from "./components/platform-panel";
 import SearchLogsPanel from "./components/search-logs-panel";
+import StorefrontPreviewPage from "./components/StorefrontPreviewPage";
 import SystemHealthPanel, { healthLabel } from "./components/system-health-panel";
 import {
   getBoncHostLoginUrl,
@@ -26,8 +27,20 @@ import {
   type SystemHealthResponse,
 } from "./lib/search-api";
 
-type MainSection = "system-health" | "search-logs" | "data-sources";
+type MainSection =
+  | "system-health"
+  | "search-logs"
+  | "data-sources"
+  | "storefront-preview";
 type DataSourcesSubTab = "engines" | "testing" | "feedback";
+
+function isStorefrontPreviewLocation(): boolean {
+  if (typeof window === "undefined") return false;
+  const hash = (window.location.hash || "").replace(/^#\/?/, "").toLowerCase();
+  if (hash === "storefront-preview") return true;
+  const params = new URLSearchParams(window.location.search);
+  return (params.get("view") || "").toLowerCase() === "storefront-preview";
+}
 
 function topbarPillClass(state: HealthState | "checking"): string {
   switch (state) {
@@ -57,8 +70,10 @@ export default function App() {
   const [authNotice, setAuthNotice] = useState("");
   const [loggingOut, setLoggingOut] = useState(false);
 
-  // Three main admin sections
-  const [activeSection, setActiveSection] = useState<MainSection>("system-health");
+  // Main sections (three admin workspaces + public Storefront Preview)
+  const [activeSection, setActiveSection] = useState<MainSection>(() =>
+    isStorefrontPreviewLocation() ? "storefront-preview" : "system-health",
+  );
   const [dataSubTab, setDataSubTab] = useState<DataSourcesSubTab>("engines");
   const [focusCategoryId, setFocusCategoryId] = useState<string>("");
   const [openEditorNonce, setOpenEditorNonce] = useState(0);
@@ -235,6 +250,26 @@ export default function App() {
       ? "Checking Health"
       : healthLabel(topbarHealthState);
 
+  useEffect(() => {
+    const onHashChange = () => {
+      if (isStorefrontPreviewLocation()) {
+        setActiveSection("storefront-preview");
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const navigateSection = useCallback((section: MainSection) => {
+    setActiveSection(section);
+    if (typeof window !== "undefined") {
+      const targetHash = `#${section}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, "", targetHash);
+      }
+    }
+  }, []);
+
   const sectionMeta: Record<MainSection, { title: string; subtitle: string }> = {
     "system-health": {
       title: "System Health & Analytics",
@@ -250,6 +285,11 @@ export default function App() {
       title: "Data Sources & Configuration",
       subtitle:
         "Manage SQL connection profiles, schema discovery, field mappings, weights, synonyms, typed filters, sync, validation, configuration history, rollback, generic engine testing, and read-only feedback logs.",
+    },
+    "storefront-preview": {
+      title: "Storefront Search Preview",
+      subtitle:
+        "Preview the reusable boncnetwork.com StorefrontSearchBar live across one or more public search engines.",
     },
   };
 
@@ -286,7 +326,7 @@ export default function App() {
             href="#system-health"
             onClick={(e) => {
               e.preventDefault();
-              setActiveSection("system-health");
+              navigateSection("system-health");
             }}
           >
             <span className="logo-word" aria-label="BONC">
@@ -298,28 +338,52 @@ export default function App() {
             <span className="brand-sub">Network · Search Admin</span>
           </a>
 
-          {authStatus === "authenticated" && (
+          {authStatus === "authenticated" ? (
             <nav className="mod-tabs" aria-label="Search Admin Sections">
               <button
                 type="button"
                 className={`mod-tab ${activeSection === "system-health" ? "active" : ""}`}
-                onClick={() => setActiveSection("system-health")}
+                onClick={() => navigateSection("system-health")}
               >
                 System Health
               </button>
               <button
                 type="button"
                 className={`mod-tab ${activeSection === "search-logs" ? "active" : ""}`}
-                onClick={() => setActiveSection("search-logs")}
+                onClick={() => navigateSection("search-logs")}
               >
                 Search Logs
               </button>
               <button
                 type="button"
                 className={`mod-tab ${activeSection === "data-sources" ? "active" : ""}`}
-                onClick={() => setActiveSection("data-sources")}
+                onClick={() => navigateSection("data-sources")}
               >
                 Data Sources &amp; Configuration
+              </button>
+              <button
+                type="button"
+                className={`mod-tab ${activeSection === "storefront-preview" ? "active" : ""}`}
+                onClick={() => navigateSection("storefront-preview")}
+              >
+                Storefront Preview
+              </button>
+            </nav>
+          ) : (
+            <nav className="mod-tabs" aria-label="Search Platform Views">
+              <button
+                type="button"
+                className={`mod-tab ${activeSection !== "storefront-preview" ? "active" : ""}`}
+                onClick={() => navigateSection("system-health")}
+              >
+                Admin Sign In
+              </button>
+              <button
+                type="button"
+                className={`mod-tab ${activeSection === "storefront-preview" ? "active" : ""}`}
+                onClick={() => navigateSection("storefront-preview")}
+              >
+                Storefront Preview
               </button>
             </nav>
           )}
@@ -385,7 +449,28 @@ export default function App() {
         </div>
       </header>
 
-      {authStatus !== "authenticated" ? (
+      {activeSection === "storefront-preview" ? (
+        <main className="mod-container">
+          <section className="page-heading">
+            <div>
+              <div className="eyebrow">
+                BONC SEARCH PLATFORM · PUBLIC STOREFRONT PREVIEW
+              </div>
+              <h1>{sectionMeta["storefront-preview"].title}</h1>
+              <p>{sectionMeta["storefront-preview"].subtitle}</p>
+            </div>
+          </section>
+
+          <StorefrontPreviewPage
+            adminCategories={authStatus === "authenticated" ? platformCategories : undefined}
+          />
+
+          <footer className="footer">
+            <span>BONC Network · General Search Platform &amp; Storefront Preview</span>
+            <span>Public Search API · Multi-Engine StorefrontSearchBar</span>
+          </footer>
+        </main>
+      ) : authStatus !== "authenticated" ? (
         <main className="mod-container">
           <div className="auth-gate-wrap">
             {authStatus === "checking" ? (
@@ -467,6 +552,13 @@ export default function App() {
                     onClick={() => void checkSession()}
                   >
                     Retry Verification
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => navigateSection("storefront-preview")}
+                  >
+                    Open Public Storefront Preview
                   </button>
                   {getBoncHostLoginUrl() && (
                     <a

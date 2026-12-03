@@ -1,0 +1,802 @@
+{
+  "suite_name": "compact_engines_golden_v1",
+  "description": "Permanent 90-query golden relevance, negative-rejection, latency, and privacy benchmark across compact search engines (articles, jobs, people).",
+  "engines": {
+    "articles": {
+      "search_mode": "public",
+      "sensitive_or_internal_fields_forbidden_public": [
+        "email",
+        "phone",
+        "password",
+        "is_admin_account",
+        "has_discoverable_profile",
+        "is_deleted",
+        "status",
+        "user_id"
+      ],
+      "queries": [
+        {
+          "id": "art_exact_01",
+          "bucket": "exact_title_name",
+          "query": "Generative Artificial Intelligence",
+          "expected_top1_id": "027AD99D-5842-4515-9CC0-586EC84D2CFA"
+        },
+        {
+          "id": "art_exact_02",
+          "bucket": "exact_title_name",
+          "query": "Why You Need a Loft Water Tank: The Ultimate Indoor Storage Solution",
+          "expected_top1_id": "0E30F477-EB9D-4836-A1C9-2515562028B9"
+        },
+        {
+          "id": "art_exact_03",
+          "bucket": "exact_title_name",
+          "query": "The Rise of Nutraceuticals: Why India's Wellness Market is Booming in 2026",
+          "expected_top1_id": "053ABF4D-596D-458C-AB52-DE5238C7013C"
+        },
+        {
+          "id": "art_exact_04",
+          "bucket": "exact_title_name",
+          "query": "Generative AI for Drug Discovery & Biomolecules",
+          "expected_top1_id": "BFAE787C-EC91-4386-8920-900B01112323"
+        },
+        {
+          "id": "art_exact_05",
+          "bucket": "exact_title_name",
+          "query": "Best Pipe Dealers in Kolkata: Market Study on Astral, Supreme, Jindal, Bansal, and Tata",
+          "expected_top1_id": "68EEECC7-C5E9-4580-ADB6-6B76B3EF05B0"
+        },
+        {
+          "id": "art_exact_06",
+          "bucket": "exact_title_name",
+          "query": "The Architecture of Adaptability: How the Post-Pandemic Era Rewrote the Corporate Playbook",
+          "expected_top1_id": "A2546D40-9F79-46A5-A74E-45FCA595B82F"
+        },
+        {
+          "id": "art_exact_07",
+          "bucket": "exact_title_name",
+          "query": "Ayurveda: The Ancient Science of Life and Its Timeless Importance for Every Family",
+          "expected_top1_id": "F4844D90-CB77-4561-9C71-1E2D31125576"
+        },
+        {
+          "id": "art_exact_08",
+          "bucket": "exact_title_name",
+          "query": "Industrial Conveyor Systems Manufacturer in India",
+          "expected_top1_id": "B39072A4-6DD6-418E-881A-83EC72F3C213"
+        },
+        {
+          "id": "art_exact_09",
+          "bucket": "exact_title_name",
+          "query": "Luxury Bathroom Wellness Solutions: Bath Tubs, Jacuzzi & Hot Tubs",
+          "expected_top1_id": "E0A594E0-C0F6-46CB-84ED-86B80641D430"
+        },
+        {
+          "id": "art_exact_10",
+          "bucket": "exact_title_name",
+          "query": "Eco-Friendly Bamboo, Wooden & Cane Furniture in India",
+          "expected_top1_id": "FC27F9DC-C0DA-4AEC-8DB5-13C526F7CEDC"
+        },
+        {
+          "id": "art_topic_01",
+          "bucket": "topic_skill_role_location",
+          "query": "plywood veneer laminate supplier",
+          "expected_any_ids": [
+            "1402CD18-BFE3-4240-AC65-4A675AF5E951",
+            "1FF40F99-8628-4963-A22B-4D1FA224091D",
+            "2A2D2A82-26AC-4F5B-BDBB-104D6B77FBCF",
+            "2EA9A962-B91A-489F-920D-71D2978FE468",
+            "5DACF0A9-4F3D-4E87-A966-1835A44F8717",
+            "B5D58B4A-C600-450D-B1BF-C4D076ACA726"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "art_topic_02",
+          "bucket": "topic_skill_role_location",
+          "query": "ayurveda nutraceutical health",
+          "expected_any_ids": [
+            "053ABF4D-596D-458C-AB52-DE5238C7013C",
+            "26BD66A0-BB4E-470A-AB70-3F3F814F1764",
+            "F4844D90-CB77-4561-9C71-1E2D31125576"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_03",
+          "bucket": "topic_skill_role_location",
+          "query": "door locks electronic security",
+          "expected_any_ids": [
+            "0813DA2A-96F6-4ECB-8DEB-9D3C73274F3E"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_04",
+          "bucket": "topic_skill_role_location",
+          "query": "power transformer manufacturer",
+          "expected_any_ids": [
+            "080C5CC9-D177-4556-BB5E-66E9F4FC5C22"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_05",
+          "bucket": "topic_skill_role_location",
+          "query": "courier parcel delivery logistics",
+          "expected_any_ids": [
+            "C1666E72-F081-4DC2-9381-B194E3D9AAB4"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_06",
+          "bucket": "topic_skill_role_location",
+          "query": "led lights indoor lighting",
+          "expected_any_ids": [
+            "FE976BC2-06F4-4FFD-B25E-7C392098AF98"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_07",
+          "bucket": "topic_skill_role_location",
+          "query": "pipe dealers in Kolkata",
+          "expected_any_ids": [
+            "68EEECC7-C5E9-4580-ADB6-6B76B3EF05B0",
+            "8C998F1C-D3FC-4864-9958-0C38A0C3575B",
+            "FA86CF7E-DE08-46B9-AE4B-D810E7DA9F99"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_08",
+          "bucket": "topic_skill_role_location",
+          "query": "marble granite ceramic tiles",
+          "expected_any_ids": [
+            "291597A2-BBEF-4FBC-B4DF-E358B6A60BF0",
+            "8FCC798B-5CAD-4B0A-AB9A-84BA7958A1BE",
+            "F68741CB-92AA-4811-9651-E3CB1BA4A6C1",
+            "25C2604E-89E1-4AAA-942D-B990744B0F28"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_09",
+          "bucket": "topic_skill_role_location",
+          "query": "business process outsourcing services",
+          "expected_any_ids": [
+            "3C740755-2D9C-44B8-9ACC-DFEB6C7BB3CE"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_topic_10",
+          "bucket": "topic_skill_role_location",
+          "query": "automotive engine spare parts",
+          "expected_any_ids": [
+            "6FFF524B-5EDC-4103-8111-E2166CE4636F"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_typo_01",
+          "bucket": "typo_synonym",
+          "query": "genrative ai",
+          "expected_any_ids": [
+            "027AD99D-5842-4515-9CC0-586EC84D2CFA",
+            "BFAE787C-EC91-4386-8920-900B01112323",
+            "D30742CF-BD6D-443F-9FC1-83F8670019AD"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_typo_02",
+          "bucket": "typo_synonym",
+          "query": "pharma company affordable medicines",
+          "expected_any_ids": [
+            "35A1A5F4-DA72-4452-9A7D-1ED421CC794A"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_typo_03",
+          "bucket": "typo_synonym",
+          "query": "artifical inteligence",
+          "expected_any_ids": [
+            "027AD99D-5842-4515-9CC0-586EC84D2CFA",
+            "D30742CF-BD6D-443F-9FC1-83F8670019AD",
+            "BFAE787C-EC91-4386-8920-900B01112323"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_typo_04",
+          "bucket": "typo_synonym",
+          "query": "nutraceuticls wellness",
+          "expected_any_ids": [
+            "053ABF4D-596D-458C-AB52-DE5238C7013C",
+            "26BD66A0-BB4E-470A-AB70-3F3F814F1764"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_typo_05",
+          "bucket": "typo_synonym",
+          "query": "safty equipment industrial",
+          "expected_any_ids": [
+            "02C0DD8D-089A-4595-854F-6DF9C3FB9C1B"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "art_neg_01",
+          "bucket": "negative_ood",
+          "query": "veterinary pet clinic",
+          "expected_zero_results": true
+        },
+        {
+          "id": "art_neg_02",
+          "bucket": "negative_ood",
+          "query": "bakery pastry chef",
+          "expected_zero_results": true
+        },
+        {
+          "id": "art_neg_03",
+          "bucket": "negative_ood",
+          "query": "astrology horoscope reading",
+          "expected_zero_results": true
+        },
+        {
+          "id": "art_neg_04",
+          "bucket": "negative_ood",
+          "query": "flight ticket booking",
+          "expected_zero_results": true
+        },
+        {
+          "id": "art_neg_05",
+          "bucket": "negative_ood",
+          "query": "dentist in Kochi",
+          "expected_zero_results": true
+        }
+      ]
+    },
+    "jobs": {
+      "search_mode": "public",
+      "sensitive_or_internal_fields_forbidden_public": [
+        "benefits",
+        "pincode",
+        "email",
+        "phone",
+        "salary",
+        "compensation",
+        "ctc",
+        "is_deleted",
+        "status",
+        "internal_id"
+      ],
+      "queries": [
+        {
+          "id": "job_exact_01",
+          "bucket": "exact_title_name",
+          "query": "AI & Machine Learning Intern",
+          "expected_top1_id": "39FEE806-61FA-42E4-8492-A6E70E30EA0E"
+        },
+        {
+          "id": "job_exact_02",
+          "bucket": "exact_title_name",
+          "query": "Backend Developer Intern .Netcore 8 / 10",
+          "expected_top1_id": "2AE7067E-D861-4CF3-A0F5-8A0C0CAC8379"
+        },
+        {
+          "id": "job_exact_03",
+          "bucket": "exact_title_name",
+          "query": "Flutter Developer",
+          "expected_top1_id": "26425D6F-8435-4AE4-A906-33B0BB68C16E"
+        },
+        {
+          "id": "job_exact_04",
+          "bucket": "exact_title_name",
+          "query": "Flutter Developer Intern",
+          "expected_top1_id": "B0BCBFE0-C112-4B54-98FC-D9373B35FBC9"
+        },
+        {
+          "id": "job_exact_05",
+          "bucket": "exact_title_name",
+          "query": "Technical Business Analyst – Analytics & Product Insights",
+          "expected_top1_id": "CA57B81D-BB02-45BC-BF9E-A23D061FF857"
+        },
+        {
+          "id": "job_exact_06",
+          "bucket": "exact_title_name",
+          "query": "Graphic designer intern",
+          "expected_top1_id": "513F6454-164F-4FB6-A253-0A7C48E52E8A"
+        },
+        {
+          "id": "job_exact_07",
+          "bucket": "exact_title_name",
+          "query": "Office & Factory Operations Manager",
+          "expected_top1_id": "EFAA34F0-AC39-4DF6-A6E8-E5CE14F61E37"
+        },
+        {
+          "id": "job_exact_08",
+          "bucket": "exact_title_name",
+          "query": "Digital Sales Expert (E-Commerce & D2C Lead)",
+          "expected_top1_id": "434D83EB-CE0A-469F-ACB2-78EF0AC05AD8"
+        },
+        {
+          "id": "job_exact_09",
+          "bucket": "exact_title_name",
+          "query": "Regional Sales Manager - Dubai (UAE)",
+          "expected_top1_id": "FF7F7328-C1B8-412B-85B7-E83443242067"
+        },
+        {
+          "id": "job_exact_10",
+          "bucket": "exact_title_name",
+          "query": "HUMAN RESOURCES ( NEW DELHI )",
+          "expected_top1_id": "A7AF86B4-F1B1-4E28-BD8D-AC9CAC08DAF3"
+        },
+        {
+          "id": "job_topic_01",
+          "bucket": "topic_skill_role_location",
+          "query": "remote python fastapi intern",
+          "expected_any_ids": [
+            "39FEE806-61FA-42E4-8492-A6E70E30EA0E"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_topic_02",
+          "bucket": "topic_skill_role_location",
+          "query": "sales jobs in Kolkata",
+          "expected_any_ids": [
+            "43CDE6ED-CAF8-41F0-97C7-2B1F6E715D6C",
+            "44010F72-35DB-4673-B5CC-F43F52FF8AEB",
+            "FC2AB90D-304D-43BE-A6D3-5B82B218003A",
+            "4F3DAFEA-D6FE-430C-83C4-F74B478CDDE1"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "job_topic_03",
+          "bucket": "topic_skill_role_location",
+          "query": "photoshop illustrator graphic design",
+          "expected_any_ids": [
+            "513F6454-164F-4FB6-A253-0A7C48E52E8A"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_topic_04",
+          "bucket": "topic_skill_role_location",
+          "query": "field sales Bengaluru skincare",
+          "expected_any_ids": [
+            "2209CF80-4B2B-4E17-8854-EC4C6FBE4ACF",
+            "8EAE71DD-AEF0-4C45-8275-B27321D68765",
+            "9DE2EBD1-F219-4925-8A7B-6A95B03221F5",
+            "434D83EB-CE0A-469F-ACB2-78EF0AC05AD8"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "job_topic_05",
+          "bucket": "topic_skill_role_location",
+          "query": "human resources hiring payroll Delhi",
+          "expected_any_ids": [
+            "A7AF86B4-F1B1-4E28-BD8D-AC9CAC08DAF3"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_topic_06",
+          "bucket": "topic_skill_role_location",
+          "query": "channel partner Dubai",
+          "expected_any_ids": [
+            "652B16B1-E27B-4ECB-A553-15EB0499B70B",
+            "FF7F7328-C1B8-412B-85B7-E83443242067"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_topic_07",
+          "bucket": "topic_skill_role_location",
+          "query": "telesales call centre credit cards",
+          "expected_any_ids": [
+            "1E33F3BE-15EA-4CE1-938A-E9616CA2EFB1"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_topic_08",
+          "bucket": "topic_skill_role_location",
+          "query": "sales partner Tokyo Japan",
+          "expected_any_ids": [
+            "10489944-EFE3-456A-9173-B4D274D2E53B",
+            "59DE6648-0705-4D1C-BBF3-337B53B19ED6"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_topic_09",
+          "bucket": "topic_skill_role_location",
+          "query": "remote nextjs data visualization analyst",
+          "expected_any_ids": [
+            "CA57B81D-BB02-45BC-BF9E-A23D061FF857"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_topic_10",
+          "bucket": "topic_skill_role_location",
+          "query": "dotnet core sql server remote",
+          "expected_any_ids": [
+            "2AE7067E-D861-4CF3-A0F5-8A0C0CAC8379",
+            "9CCD47EB-27EC-4842-821F-A905F6857732"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_typo_01",
+          "bucket": "typo_synonym",
+          "query": "ML intern",
+          "expected_any_ids": [
+            "39FEE806-61FA-42E4-8492-A6E70E30EA0E"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_typo_02",
+          "bucket": "typo_synonym",
+          "query": "backend dev",
+          "expected_any_ids": [
+            "2AE7067E-D861-4CF3-A0F5-8A0C0CAC8379",
+            "9CCD47EB-27EC-4842-821F-A905F6857732"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_typo_03",
+          "bucket": "typo_synonym",
+          "query": "fluter developer",
+          "expected_any_ids": [
+            "26425D6F-8435-4AE4-A906-33B0BB68C16E",
+            "B0BCBFE0-C112-4B54-98FC-D9373B35FBC9"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "job_typo_04",
+          "bucket": "typo_synonym",
+          "query": "sales Bangalore",
+          "expected_any_ids": [
+            "2209CF80-4B2B-4E17-8854-EC4C6FBE4ACF",
+            "434D83EB-CE0A-469F-ACB2-78EF0AC05AD8",
+            "8EAE71DD-AEF0-4C45-8275-B27321D68765",
+            "9DE2EBD1-F219-4925-8A7B-6A95B03221F5"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "job_typo_05",
+          "bucket": "typo_synonym",
+          "query": "software engineer remote",
+          "expected_any_ids": [
+            "26425D6F-8435-4AE4-A906-33B0BB68C16E",
+            "2AE7067E-D861-4CF3-A0F5-8A0C0CAC8379",
+            "9CCD47EB-27EC-4842-821F-A905F6857732",
+            "B0BCBFE0-C112-4B54-98FC-D9373B35FBC9",
+            "39FEE806-61FA-42E4-8492-A6E70E30EA0E"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "job_neg_01",
+          "bucket": "negative_ood",
+          "query": "plumbing contractor",
+          "expected_zero_results": true
+        },
+        {
+          "id": "job_neg_02",
+          "bucket": "negative_ood",
+          "query": "dentist in Mumbai",
+          "expected_zero_results": true
+        },
+        {
+          "id": "job_neg_03",
+          "bucket": "negative_ood",
+          "query": "tractor spare parts",
+          "expected_zero_results": true
+        },
+        {
+          "id": "job_neg_04",
+          "bucket": "negative_ood",
+          "query": "wedding florist decorator",
+          "expected_zero_results": true
+        },
+        {
+          "id": "job_neg_05",
+          "bucket": "negative_ood",
+          "query": "veterinary clinic doctor",
+          "expected_zero_results": true
+        }
+      ]
+    },
+    "people": {
+      "search_mode": "public",
+      "sensitive_or_internal_fields_forbidden_public": [
+        "has_discoverable_profile",
+        "is_admin_account",
+        "email",
+        "phone",
+        "password",
+        "user_id",
+        "user_row_id"
+      ],
+      "queries": [
+        {
+          "id": "ppl_exact_01",
+          "bucket": "exact_title_name",
+          "query": "Prabhanshukamal Ahirwar",
+          "expected_top1_id": "08A51666-404D-466E-A514-AE9D138A331A"
+        },
+        {
+          "id": "ppl_exact_02",
+          "bucket": "exact_title_name",
+          "query": "Utkarsh Tiwari",
+          "expected_top1_id": "10E1FD81-F2CB-44EF-A5F7-82A50B3FB3AA"
+        },
+        {
+          "id": "ppl_exact_03",
+          "bucket": "exact_title_name",
+          "query": "Mandeep Chauhan",
+          "expected_top1_id": "A6F40CEC-72F2-439D-BE5E-502E536BEDFC"
+        },
+        {
+          "id": "ppl_exact_04",
+          "bucket": "exact_title_name",
+          "query": "Jyoshna jilagam",
+          "expected_top1_id": "4A77A95C-0662-4661-BB93-1088E2CEBBE8"
+        },
+        {
+          "id": "ppl_exact_05",
+          "bucket": "exact_title_name",
+          "query": "Vikas Garg",
+          "expected_top1_id": "B6D830E5-163F-4854-B521-B566BE3B4881"
+        },
+        {
+          "id": "ppl_exact_06",
+          "bucket": "exact_title_name",
+          "query": "Priyal Parmar",
+          "expected_top1_id": "4BA2A887-F649-4C8F-A614-58DB10C760BA"
+        },
+        {
+          "id": "ppl_exact_07",
+          "bucket": "exact_title_name",
+          "query": "Karthik Ramanadham",
+          "expected_top1_id": "7C993185-346E-4886-9CD4-23E66DF5933F"
+        },
+        {
+          "id": "ppl_exact_08",
+          "bucket": "exact_title_name",
+          "query": "Anushika Ray",
+          "expected_top1_id": "AF816E0A-3B71-4089-8487-D1DAADE313BF"
+        },
+        {
+          "id": "ppl_exact_09",
+          "bucket": "exact_title_name",
+          "query": "Nabil Aslam",
+          "expected_top1_id": "F06B31B6-3F3D-4BC2-824A-FE093F56A34D"
+        },
+        {
+          "id": "ppl_exact_10",
+          "bucket": "exact_title_name",
+          "query": "Deepak Vaid",
+          "expected_top1_id": "AE8C4340-14B7-4032-99EB-0165C8834667"
+        },
+        {
+          "id": "ppl_topic_01",
+          "bucket": "topic_skill_role_location",
+          "query": "flutter developer Pune",
+          "expected_any_ids": [
+            "55E05589-90E3-488C-9CE4-9E3B1EA198D7",
+            "85B534E4-4750-4F50-9E0A-3C5DD0524DDC",
+            "DD02B927-BB52-4BFD-B083-87F138698C6F"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_topic_02",
+          "bucket": "topic_skill_role_location",
+          "query": "python backend developer Noida",
+          "expected_any_ids": [
+            "A6F40CEC-72F2-439D-BE5E-502E536BEDFC"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_topic_03",
+          "bucket": "topic_skill_role_location",
+          "query": "data analyst Bangalore",
+          "expected_any_ids": [
+            "A102171F-9271-4E4E-84BD-757405A02E6D",
+            "A6B545E3-F8A0-44F8-81FD-FD8494CCB785"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_topic_04",
+          "bucket": "topic_skill_role_location",
+          "query": "generative ai intern",
+          "expected_any_ids": [
+            "0ABD630C-0156-4BA2-86F1-6B9A6EE937FF",
+            "CC9F28F5-7421-42AA-BF2F-BEB7618D2003",
+            "2F88D713-DA22-46A2-B20B-878F223D6602",
+            "08A51666-404D-466E-A514-AE9D138A331A"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "ppl_topic_05",
+          "bucket": "topic_skill_role_location",
+          "query": "android developer Delhi",
+          "expected_any_ids": [
+            "5F9FE274-1FED-4C0F-A4DE-406B1B31F4A1",
+            "52929599-7592-4562-93DC-F84EDD270C3A"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_topic_06",
+          "bucket": "topic_skill_role_location",
+          "query": "dotnet developer",
+          "expected_any_ids": [
+            "2545BEE1-85B2-4FE5-BEAC-26DB34FCCD52",
+            "1F233272-3DBF-404E-9056-970B8672414F"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_topic_07",
+          "bucket": "topic_skill_role_location",
+          "query": "docker ci cd software engineer",
+          "expected_any_ids": [
+            "202A34EE-BBB8-4800-9BEA-E27E0794D145",
+            "A6F40CEC-72F2-439D-BE5E-502E536BEDFC",
+            "466C80E9-45A4-4CA4-A2B6-99023E3E6714"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "ppl_topic_08",
+          "bucket": "topic_skill_role_location",
+          "query": "nutraceutical manufacturer Karnal",
+          "expected_any_ids": [
+            "AE8C4340-14B7-4032-99EB-0165C8834667"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_topic_09",
+          "bucket": "topic_skill_role_location",
+          "query": "finance analyst Jaipur",
+          "expected_any_ids": [
+            "B2D90593-3EF1-4896-8C42-AEE96FB8C7A5"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_topic_10",
+          "bucket": "topic_skill_role_location",
+          "query": "flutter developer Hyderabad",
+          "expected_any_ids": [
+            "7C993185-346E-4886-9CD4-23E66DF5933F"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_typo_01",
+          "bucket": "typo_synonym",
+          "query": "genrative ai",
+          "expected_any_ids": [
+            "0ABD630C-0156-4BA2-86F1-6B9A6EE937FF",
+            "CC9F28F5-7421-42AA-BF2F-BEB7618D2003",
+            "2F88D713-DA22-46A2-B20B-878F223D6602",
+            "08A51666-404D-466E-A514-AE9D138A331A",
+            "4BA2A887-F649-4C8F-A614-58DB10C760BA",
+            "4A77A95C-0662-4661-BB93-1088E2CEBBE8"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "ppl_typo_02",
+          "bucket": "typo_synonym",
+          "query": "ML intern",
+          "expected_any_ids": [
+            "BE410F98-D7AA-4697-80DE-D14A5AAE9365",
+            "4B5F08F1-2DDD-4A1B-B25F-5B3597DFB2C9",
+            "E235523A-8F86-4200-A48A-2E6698068693",
+            "08A51666-404D-466E-A514-AE9D138A331A",
+            "2F88D713-DA22-46A2-B20B-878F223D6602",
+            "4BA2A887-F649-4C8F-A614-58DB10C760BA",
+            "F06B31B6-3F3D-4BC2-824A-FE093F56A34D"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "ppl_typo_03",
+          "bucket": "typo_synonym",
+          "query": "backend dev",
+          "expected_any_ids": [
+            "A6F40CEC-72F2-439D-BE5E-502E536BEDFC",
+            "A6E1E374-C989-4EBF-9A79-FF7CA15CD78B"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "ppl_typo_04",
+          "bucket": "typo_synonym",
+          "query": "fluter developer",
+          "expected_any_ids": [
+            "061B86B3-CD8E-40D6-AFF5-A637E7BF4447",
+            "06B76869-693A-45D1-84B7-C890EFBBCAF9",
+            "1FBBABD0-1682-4C2B-9865-6BD2E75715BF",
+            "22CA86AE-9F1A-4A1A-9EC5-4E037F2B3B04",
+            "2FEC6F6E-4BB8-49D4-8658-DAD35F9A231B",
+            "55E05589-90E3-488C-9CE4-9E3B1EA198D7",
+            "7C993185-346E-4886-9CD4-23E66DF5933F",
+            "85B534E4-4750-4F50-9E0A-3C5DD0524DDC",
+            "A43B7C22-D027-44B6-8C0D-B11F546A0E3F",
+            "BA714F6D-A31A-441A-B99E-FE705469A250",
+            "DCA72ADC-FC16-428D-BE4A-5202608BE8A5",
+            "E04227E1-1728-4FE3-8D67-2B3A5553326C",
+            "E431298E-5E67-4F49-8113-5AF05CDA24C9",
+            "E4D42969-9A03-4EA4-BD6E-42514C2004DE",
+            "F42AAA9C-04F7-43C8-8ADE-F7BC2AF941F8",
+            "D6296B5F-2AED-4EAE-A799-3140CA129AC3"
+          ],
+          "top_k": 3
+        },
+        {
+          "id": "ppl_typo_05",
+          "bucket": "typo_synonym",
+          "query": "software developer Bengaluru",
+          "expected_any_ids": [
+            "D7889913-BA1C-4CDB-AE5C-40F85445A5A6",
+            "A6E1E374-C989-4EBF-9A79-FF7CA15CD78B",
+            "A43B7C22-D027-44B6-8C0D-B11F546A0E3F",
+            "08A51666-404D-466E-A514-AE9D138A331A"
+          ],
+          "top_k": 5
+        },
+        {
+          "id": "ppl_neg_01",
+          "bucket": "negative_ood",
+          "query": "plumbing contractor",
+          "expected_zero_results": true
+        },
+        {
+          "id": "ppl_neg_02",
+          "bucket": "negative_ood",
+          "query": "tractor spare parts",
+          "expected_zero_results": true
+        },
+        {
+          "id": "ppl_neg_03",
+          "bucket": "negative_ood",
+          "query": "dentist in Kochi",
+          "expected_zero_results": true
+        },
+        {
+          "id": "ppl_neg_04",
+          "bucket": "negative_ood",
+          "query": "wedding florist decorator",
+          "expected_zero_results": true
+        },
+        {
+          "id": "ppl_neg_05",
+          "bucket": "negative_ood",
+          "query": "bakery pastry chef",
+          "expected_zero_results": true
+        }
+      ]
+    }
+  }
+}

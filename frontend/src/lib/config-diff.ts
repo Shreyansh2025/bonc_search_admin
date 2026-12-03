@@ -1,8 +1,10 @@
 import type {
   PlatformCategoryConfig,
   PlatformFieldConfig,
+  PlatformRulesConfig,
   PlatformSourceFilter,
   PlatformTermBoostRule,
+  SemanticTriggerMode,
 } from "./search-api.ts";
 
 export type ConfigDiffSection =
@@ -55,6 +57,35 @@ export interface FullEditorDraftSnapshot {
     semantic_candidate_limit: number;
     lexical_weight: number;
     semantic_weight: number;
+    min_score_cutoff: number;
+    relative_score_floor: number;
+    min_query_term_coverage: number;
+    require_core_field_match: boolean;
+    semantic_trigger_mode: SemanticTriggerMode;
+    lexical_result_threshold: number;
+  };
+}
+
+export function normalizeRulesConfig(
+  rules: PlatformRulesConfig,
+): FullEditorDraftSnapshot["rules"] {
+  return {
+    lexical_enabled: Boolean(rules.lexical_enabled),
+    semantic_enabled: Boolean(rules.semantic_enabled),
+    semantic_min_score: Number(rules.semantic_min_score),
+    semantic_high_confidence_score: Number(
+      rules.semantic_high_confidence_score ?? 75,
+    ),
+    semantic_candidate_limit: Number(rules.semantic_candidate_limit),
+    lexical_weight: Number(rules.lexical_weight),
+    semantic_weight: Number(rules.semantic_weight),
+    min_score_cutoff: Number(rules.min_score_cutoff ?? 0),
+    relative_score_floor: Number(rules.relative_score_floor ?? 0),
+    min_query_term_coverage: Number(rules.min_query_term_coverage ?? 0),
+    require_core_field_match: Boolean(rules.require_core_field_match ?? false),
+    semantic_trigger_mode:
+      rules.semantic_trigger_mode === "fallback" ? "fallback" : "always",
+    lexical_result_threshold: Number(rules.lexical_result_threshold ?? 20),
   };
 }
 
@@ -177,17 +208,7 @@ export function extractFullDraftFromConfig(
       boost: Number(rule.boost),
       field_key: rule.field_key ?? null,
     })),
-    rules: {
-      lexical_enabled: Boolean(config.rules.lexical_enabled),
-      semantic_enabled: Boolean(config.rules.semantic_enabled),
-      semantic_min_score: Number(config.rules.semantic_min_score),
-      semantic_high_confidence_score: Number(
-        config.rules.semantic_high_confidence_score ?? 75,
-      ),
-      semantic_candidate_limit: Number(config.rules.semantic_candidate_limit),
-      lexical_weight: Number(config.rules.lexical_weight),
-      semantic_weight: Number(config.rules.semantic_weight),
-    },
+    rules: normalizeRulesConfig(config.rules),
   };
 }
 
@@ -412,28 +433,8 @@ export function computeCategoryConfigDiff(
   }
 
   // 6. Retrieval & fusion rules
-  const baseRules = {
-    lexical_enabled: Boolean(baseConfig.rules.lexical_enabled),
-    semantic_enabled: Boolean(baseConfig.rules.semantic_enabled),
-    semantic_min_score: Number(baseConfig.rules.semantic_min_score),
-    semantic_high_confidence_score: Number(
-      baseConfig.rules.semantic_high_confidence_score ?? 75,
-    ),
-    semantic_candidate_limit: Number(baseConfig.rules.semantic_candidate_limit),
-    lexical_weight: Number(baseConfig.rules.lexical_weight),
-    semantic_weight: Number(baseConfig.rules.semantic_weight),
-  };
-  const targetRules = {
-    lexical_enabled: Boolean(targetConfig.rules.lexical_enabled),
-    semantic_enabled: Boolean(targetConfig.rules.semantic_enabled),
-    semantic_min_score: Number(targetConfig.rules.semantic_min_score),
-    semantic_high_confidence_score: Number(
-      targetConfig.rules.semantic_high_confidence_score ?? 75,
-    ),
-    semantic_candidate_limit: Number(targetConfig.rules.semantic_candidate_limit),
-    lexical_weight: Number(targetConfig.rules.lexical_weight),
-    semantic_weight: Number(targetConfig.rules.semantic_weight),
-  };
+  const baseRules = normalizeRulesConfig(baseConfig.rules);
+  const targetRules = normalizeRulesConfig(targetConfig.rules);
   (Object.keys(baseRules) as Array<keyof typeof baseRules>).forEach((ruleKey) => {
     if (baseRules[ruleKey] !== targetRules[ruleKey]) {
       changes.push({

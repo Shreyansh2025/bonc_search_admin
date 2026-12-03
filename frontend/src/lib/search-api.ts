@@ -221,6 +221,8 @@ export interface PlatformTermBoostRule {
   field_key?: string | null;
 }
 
+export type SemanticTriggerMode = "always" | "fallback";
+
 export interface PlatformRulesConfig {
   lexical_enabled: boolean;
   semantic_enabled: boolean;
@@ -229,6 +231,12 @@ export interface PlatformRulesConfig {
   semantic_candidate_limit: number;
   lexical_weight: number;
   semantic_weight: number;
+  min_score_cutoff?: number;
+  relative_score_floor?: number;
+  min_query_term_coverage?: number;
+  require_core_field_match?: boolean;
+  semantic_trigger_mode?: SemanticTriggerMode;
+  lexical_result_threshold?: number;
 }
 
 export interface PlatformSourceFilter {
@@ -585,6 +593,7 @@ export interface PlatformQueryPlan {
   filtered_document_count?: number;
   eligible_document_count?: number;
   semantic_high_confidence_score?: number;
+  semantic_triggered?: boolean;
   semantic_candidates_kept?: number;
   semantic_candidates_rejected?: number;
   ranking_engine?: string;

@@ -51,3 +51,5 @@ tmp/
 # OS / Editor
 .DS_Store
 Thumbs.db
+
+local_bonc_auth_stub.py
